@@ -1,0 +1,44 @@
+__pycache__/
+*.pyc
+*.egg-info/
+.ipynb_checkpoints/
+data/progress.json
+data/*.db
+.DS_Store
+notebooks/
+
+# PyPI build artifacts
+dist/
+build/
+.venv/
+.run/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+credentials/
+secrets/
+
+# Deployment-private and generated audit artifacts
+supabase/migrations/
+reports/
+web/AGENTS.md
+web/CLAUDE.md
+
+# Frontend build and local deployment state
+web/node_modules/
+web/.next/
+web/out/
+web/.wrangler/
+.wrangler/
+.dev.vars
+
+# JupyterLab extension build artifacts
+labextension/lib/
+labextension/node_modules/
+labextension/torchcode_labext/labextension/
+labextension/tsconfig.tsbuildinfo
+labextension/yarn.lock
