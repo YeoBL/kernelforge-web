@@ -37,6 +37,18 @@ class _Arch:
     def block_dim(self): return self.block_shape
     def grid_dim(self): return self.grid_shape
 
+    @staticmethod
+    def atomic_add(pointer: Any, value: Any, **_: Any) -> Any:
+        previous = pointer[0]
+        pointer[0] = previous + value
+        return previous
+
+    @staticmethod
+    def atomic_fmax(pointer: Any, value: Any, **_: Any) -> Any:
+        previous = pointer[0]
+        pointer[0] = max(previous, value)
+        return previous
+
 
 class _KernelLaunch:
     def __init__(self, function: Any, arguments: tuple[Any, ...], arch: _Arch) -> None:
@@ -58,6 +70,78 @@ class _KernelLaunch:
                                 self.function(*self.arguments)
 
 
+class _TensorArgument:
+    """Expose the pointer-like surface of a native CuTe runtime tensor."""
+
+    def __init__(self, buffer: Any) -> None:
+        self._buffer = buffer
+        self.iterator = self
+
+    def __len__(self) -> int:
+        return len(self._buffer)
+
+    def __getitem__(self, index: int) -> Any:
+        return self._buffer[index]
+
+    def __setitem__(self, index: int, value: Any) -> None:
+        self._buffer[index] = value
+
+    def __add__(self, offset: int) -> "_TensorPointer":
+        return _TensorPointer(self, int(offset))
+
+
+class _TensorPointer:
+    def __init__(self, tensor: _TensorArgument, offset: int) -> None:
+        self._tensor = tensor
+        self._offset = offset
+
+    def __getitem__(self, index: int) -> Any:
+        return self._tensor[self._offset + int(index)]
+
+    def __setitem__(self, index: int, value: Any) -> None:
+        self._tensor[self._offset + int(index)] = value
+
+    def __add__(self, offset: int) -> "_TensorPointer":
+        return _TensorPointer(self._tensor, self._offset + int(offset))
+
+
+class _Layout:
+    def __init__(self, shape: Any, stride: Any | None = None) -> None:
+        self.shape = (shape,) if isinstance(shape, int) else tuple(shape)
+        if stride is None:
+            running = 1
+            strides: list[int] = []
+            for size in reversed(self.shape):
+                strides.append(running)
+                running *= int(size)
+            self.stride = tuple(reversed(strides))
+        else:
+            self.stride = (stride,) if isinstance(stride, int) else tuple(stride)
+
+
+class _TensorView:
+    """Small strided tensor view used by authored model-solution tiles."""
+
+    def __init__(self, iterator: Any, layout: _Layout, offset: int = 0) -> None:
+        self.iterator = iterator
+        self.layout = layout
+        self.shape = layout.shape
+        self._offset = offset
+
+    def _linear(self, coordinate: Any) -> int:
+        values = (coordinate,) if isinstance(coordinate, int) else tuple(coordinate)
+        return self._offset + sum(
+            int(index) * int(stride)
+            for index, stride in zip(values, self.layout.stride)
+        )
+
+    def __getitem__(self, coordinate: Any) -> Any:
+        return self.iterator[self._linear(coordinate)]
+
+    def __setitem__(self, coordinate: Any, value: Any) -> None:
+        self.iterator[self._linear(coordinate)] = value
+
+
 class _FakeCute:
     Tensor = object
     Shape = object
@@ -74,6 +158,33 @@ class _FakeCute:
 
     def jit(self, function: Any) -> Any:
         return function
+
+    @staticmethod
+    def make_layout(shape: Any, stride: Any | None = None, **_: Any) -> _Layout:
+        return _Layout(shape, stride)
+
+    @staticmethod
+    def make_tensor(iterator: Any, layout: Any, **_: Any) -> _TensorView:
+        if not isinstance(layout, _Layout):
+            layout = _Layout(layout)
+        return _TensorView(iterator, layout)
+
+    @staticmethod
+    def local_tile(tensor: _TensorView, tiler: Any, coord: Any, **_: Any) -> _TensorView:
+        tile_layout = tiler if isinstance(tiler, _Layout) else _Layout(tiler)
+        coordinates = (coord,) if isinstance(coord, int) else tuple(coord)
+        offset = tensor._offset + sum(
+            int(block) * int(tile) * int(stride)
+            for block, tile, stride in zip(
+                coordinates, tile_layout.shape, tensor.layout.stride
+            )
+        )
+        # A local tile inherits the parent tensor's physical strides.
+        return _TensorView(
+            tensor.iterator,
+            _Layout(tile_layout.shape, tensor.layout.stride[: len(tile_layout.shape)]),
+            offset,
+        )
 
     @staticmethod
     def size(value: Any, **_: Any) -> int:
@@ -100,10 +211,16 @@ class _FakeCutlass(SimpleNamespace):
     Float64 = float
     Boolean = bool
 
+    class Constexpr:
+        def __class_getitem__(cls, item: Any) -> Any:
+            return item
+
     @staticmethod
     def max(left: Any, right: Any) -> Any: return max(left, right)
     @staticmethod
     def min(left: Any, right: Any) -> Any: return min(left, right)
+    @staticmethod
+    def const_expr(value: Any) -> Any: return value
 
 
 _SAFE_BUILTINS = {
@@ -153,7 +270,12 @@ def _compile(source: str) -> tuple[Any, _FakeCute]:
     return solve, cute
 
 
-def execute_cute_compat(source: str, cases: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def execute_cute_compat(
+    source: str,
+    cases: Sequence[Mapping[str, Any]],
+    *,
+    task_id: str | None = None,
+) -> dict[str, Any]:
     try:
         solve, _ = _compile(source)
     except Exception as error:
@@ -166,9 +288,19 @@ def execute_cute_compat(source: str, cases: Sequence[Mapping[str, Any]]) -> dict
     for case in cases:
         trace = TraceState()
         buffers = {name: SimBuffer(name, copy.deepcopy(values), trace) for name, values in case["buffers"].items()}
+        if task_id == "integer_matrix_power":
+            scratch_elements = int(case["params"]["n"]) ** 2
+            for scratch_name in ("scratch_base", "scratch_result"):
+                if scratch_name in names:
+                    buffers[scratch_name] = SimBuffer(
+                        scratch_name, [0.0] * scratch_elements, trace
+                    )
+        tensor_arguments = {
+            name: _TensorArgument(buffer) for name, buffer in buffers.items()
+        }
         arguments, unknown = [], []
         for name in names:
-            if name in buffers: arguments.append(buffers[name])
+            if name in tensor_arguments: arguments.append(tensor_arguments[name])
             elif name in case["params"]: arguments.append(case["params"][name])
             else: unknown.append(name)
         failures: list[str] = []

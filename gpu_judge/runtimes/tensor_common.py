@@ -195,7 +195,13 @@ def execute_tensor_code(
         failures: list[str] = []
         try:
             with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
-                returned = solve(input_buffers, dict(case["params"]))
+                parameters = dict(case["params"])
+                invoke = getattr(adapter, "invoke", None)
+                returned = (
+                    invoke(solve, input_buffers, parameters)
+                    if callable(invoke)
+                    else solve(input_buffers, parameters)
+                )
                 adapter.synchronize()
             outputs = _normalise_outputs(returned, list(expected))
             for name, wanted in expected.items():

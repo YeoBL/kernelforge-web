@@ -104,7 +104,8 @@ def main() -> None:
         separators=(",", ":"),
     ).encode("utf-8")
     index = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "verification_authority": capabilities["verification_authority"],
         "content_version": hashlib.sha256(version_payload).hexdigest()[:16],
         "pytorch": pytorch_summaries,
         "gpu": gpu_summaries,

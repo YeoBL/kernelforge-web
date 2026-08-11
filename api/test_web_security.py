@@ -35,6 +35,33 @@ class WebSecurityTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             AdminUserUpdate.model_validate({"is_superadmin": True})
 
+    @patch("api.main.WEB_MODE", True)
+    @patch("api.main.update_user_admin")
+    def test_superadmin_can_update_own_monthly_limit(self, update_user: Mock):
+        owner = UserContext(
+            id="owner-id", email="owner@example.com", username="owner",
+            is_admin=True, is_superadmin=True,
+        )
+        update_user.return_value = {
+            "id": "owner-id", "username": "owner",
+            "monthly_submission_limit": 250,
+        }
+
+        result = administrator_update_user(
+            "owner-id",
+            AdminUserUpdate(monthly_submission_limit=250),
+            user=owner,
+        )
+
+        self.assertEqual(result["monthly_submission_limit"], 250)
+        update_user.assert_called_once_with(
+            actor_id="owner-id",
+            user_id="owner-id",
+            monthly_submission_limit=250,
+            is_admin=None,
+            suspended=None,
+        )
+
     def test_audit_endpoint_requires_superadmin_dependency(self):
         route = next(route for route in app.routes if getattr(route, "path", None) == "/api/admin/audit-log")
         dependencies = [dependency.call for dependency in route.dependant.dependencies]

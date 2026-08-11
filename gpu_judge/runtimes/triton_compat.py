@@ -5,12 +5,18 @@ KernelForge execute a useful subset of ordinary ``@triton.jit`` kernels on the
 CPU, block by block, so learners can validate indexing and numerical results
 without an NVIDIA GPU or a Triton installation.
 
-The compiler accepts a module containing imports, helper-free functions, and
-``@triton.jit`` kernel definitions.  It rejects top-level execution and unsafe
-operations before evaluating the source in a restricted namespace.  A compiled
-kernel uses familiar launch syntax::
+The compiler accepts a module containing imports, host orchestration functions,
+and ``@triton.jit`` kernel definitions.  It rejects top-level execution and
+unsafe operations before evaluating the source in a restricted namespace.  A
+compiled kernel uses familiar launch syntax::
 
     kernel[(triton.cdiv(n, BLOCK),)](x, y, out, n, BLOCK=BLOCK)
+
+For operations that need multiple launches, define the host entry point
+``solve(buffers, params)``.  It receives the task's mutable buffers and scalar
+parameters, launches one or more JIT helpers, and returns ``None``. Temporary
+device storage is available through ``buffers.scratch_like("buffer_name")``.
+Modules without ``solve`` retain the legacy single-kernel auto-launch contract.
 
 Supported ``tl`` operations are intentionally focused on beginner and
 intermediate elementwise/reduction kernels: program IDs, ``arange``, pointer
@@ -32,6 +38,27 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 class TritonCompatibilityError(RuntimeError):
     """Raised when source uses syntax outside this educational runtime."""
+
+
+class TritonBufferMap(dict[str, Any]):
+    """Task buffers with backend-owned temporary allocation for ``solve``."""
+
+    def __init__(
+        self,
+        buffers: Mapping[str, Any],
+        scratch_factory: Callable[[Any, str], Any],
+    ) -> None:
+        super().__init__(buffers)
+        self._scratch_factory = scratch_factory
+        self._scratch_count = 0
+
+    def scratch_like(self, name: str) -> Any:
+        """Allocate a temporary matching a named task buffer."""
+        if name not in self:
+            raise TritonCompatibilityError(f"Unknown buffer {name!r} for scratch allocation")
+        scratch_name = f"_scratch_{self._scratch_count}_{name}"
+        self._scratch_count += 1
+        return self._scratch_factory(self[name], scratch_name)
 
 
 class Vector:
@@ -59,6 +86,9 @@ class Vector:
 
     def __repr__(self) -> str:
         return f"Vector({list(self.values)!r})"
+
+    def to(self, dtype: Callable[[Any], Any], **_: Any) -> "Vector":
+        return Vector(dtype(value) for value in self.values)
 
     def _binary(self, other: Any, operation: Callable[[Any, Any], Any]) -> "Vector":
         right = _lanes(other, len(self))
@@ -191,6 +221,73 @@ def _reduce(function: Callable[[Sequence[Any]], Any]) -> Callable[..., Any]:
     return apply
 
 
+def _cumsum(value: Any, axis: int = 0, **_: Any) -> Any:
+    if axis != 0 or not isinstance(value, Vector):
+        raise TritonCompatibilityError("This CPU compatibility mode supports vector cumsum on axis=0")
+    running: Any = 0
+    output: list[Any] = []
+    for item in value.values:
+        running += item
+        output.append(running)
+    return Vector(output)
+
+
+def _sort(value: Any, dim: int | None = None, descending: bool = False, **_: Any) -> Any:
+    if dim not in (None, 0) or not isinstance(value, Vector):
+        raise TritonCompatibilityError("This CPU compatibility mode supports vector sort on dim=0")
+    return Vector(sorted(value.values, reverse=descending))
+
+
+def _topk(value: Any, k: int, dim: int | None = None, **_: Any) -> tuple[Any, Any]:
+    if dim not in (None, 0) or not isinstance(value, Vector):
+        raise TritonCompatibilityError("This CPU compatibility mode supports vector topk on dim=0")
+    ranked = sorted(enumerate(value.values), key=lambda item: (-item[1], item[0]))[:int(k)]
+    return Vector(item[1] for item in ranked), Vector(item[0] for item in ranked)
+
+
+def _argmax(value: Any, axis: int | None = None, **_: Any) -> int:
+    if axis not in (None, 0) or not isinstance(value, Vector):
+        raise TritonCompatibilityError("This CPU compatibility mode supports vector argmax on axis=0")
+    return max(range(len(value)), key=lambda index: value[index])
+
+
+def _associative_scan(value: Any, axis: int, combine_fn: Any, **_: Any) -> Any:
+    if axis != 0 or not isinstance(value, tuple) or not value or not all(isinstance(item, Vector) for item in value):
+        raise TritonCompatibilityError("This CPU compatibility mode supports tuple-vector associative_scan on axis=0")
+    length = len(value[0])
+    if any(len(item) != length for item in value):
+        raise TritonCompatibilityError("associative_scan inputs must have the same lane count")
+    function = combine_fn.function if isinstance(combine_fn, TritonKernel) else combine_fn
+    accumulators = tuple(item[0] for item in value)
+    outputs = [[item] for item in accumulators]
+    for lane in range(1, length):
+        right = tuple(item[lane] for item in value)
+        combined = function(*accumulators, *right)
+        accumulators = combined if isinstance(combined, tuple) else (combined,)
+        for output, item in zip(outputs, accumulators):
+            output.append(item)
+    return tuple(Vector(items) for items in outputs)
+
+
+def _atomic_min(pointer: Pointer, value: Any, mask: Any = None, **_: Any) -> Any:
+    if not isinstance(pointer, Pointer):
+        raise TritonCompatibilityError("tl.atomic_min expects a pointer argument")
+    if isinstance(pointer.offset, Vector):
+        values = _lanes(value, len(pointer.offset))
+        masks = _lanes(True if mask is None else mask, len(pointer.offset))
+        previous = []
+        for index, item, valid in zip(pointer.offset, values, masks):
+            old = _read(pointer, int(index))
+            previous.append(old)
+            if valid:
+                _write(pointer, int(index), min(old, item))
+        return Vector(previous)
+    old = _read(pointer, int(pointer.offset))
+    if mask is None or bool(mask):
+        _write(pointer, int(pointer.offset), min(old, value))
+    return old
+
+
 def _dot(left: Any, right: Any, **_: Any) -> Any:
     if isinstance(left, Vector) and isinstance(right, Vector):
         return sum(a * b for a, b in zip(left, right))
@@ -248,17 +345,27 @@ def _make_tl_module() -> types.ModuleType:
     tl.pow = lambda left, right: left ** right
     tl.abs = _elementwise(abs)
     tl.sigmoid = _elementwise(lambda value: 1 / (1 + math.exp(-value)))
+    tl.minimum = lambda left, right: left._binary(right, min) if isinstance(left, Vector) else (right._rbinary(left, min) if isinstance(right, Vector) else min(left, right))
+    tl.maximum = lambda left, right: left._binary(right, max) if isinstance(left, Vector) else (right._rbinary(left, max) if isinstance(right, Vector) else max(left, right))
     tl.sum = _reduce(sum)
     tl.max = _reduce(max)
     tl.min = _reduce(min)
+    tl.cumsum = _cumsum
+    tl.sort = _sort
+    tl.topk = _topk
+    tl.argmax = _argmax
+    tl.associative_scan = _associative_scan
+    tl.atomic_min = _atomic_min
     tl.dot = _dot
     tl.full = lambda shape, value, **_: Vector(value for _ in range(_shape_size(shape)))
-    tl.zeros = lambda shape, **_: Vector(0.0 for _ in range(_shape_size(shape)))
+    tl.zeros = lambda shape, dtype=None, **_: Vector(0.0 for _ in range(_shape_size(shape)))
     tl.static_range = range
     tl.multiple_of = lambda value, _: value
     tl.max_contiguous = lambda value, _: value
     tl.any = lambda value, axis=None: any(value.values) if isinstance(value, Vector) else bool(value)
     tl.all = lambda value, axis=None: all(value.values) if isinstance(value, Vector) else bool(value)
+    tl.int32 = int
+    tl.float32 = float
     return tl
 
 
@@ -426,7 +533,9 @@ class _SourceValidator(ast.NodeVisitor):
             if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant) and isinstance(statement.value.value, str):
                 continue
             if not isinstance(statement, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef)):
-                raise TritonCompatibilityError("Source may define functions and imports only; launches are performed by KernelForge")
+                raise TritonCompatibilityError(
+                    "Source may define functions and imports only; place kernel launches inside solve(buffers, params)"
+                )
         self.generic_visit(node)
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
@@ -444,9 +553,10 @@ class _SourceValidator(ast.NodeVisitor):
 
 @dataclass(frozen=True)
 class CompiledTritonModule:
-    """A validated source module and the jit kernels it defines."""
+    """A validated source module, its JIT kernels, and optional orchestrator."""
 
     kernels: Mapping[str, TritonKernel]
+    orchestrator: Callable[[Mapping[str, Any], Mapping[str, Any]], Any] | None = None
 
     def kernel(self, name: str | None = None) -> TritonKernel:
         if name is not None:
@@ -458,6 +568,45 @@ class CompiledTritonModule:
             choices = ", ".join(self.kernels) or "none"
             raise TritonCompatibilityError(f"Choose a kernel explicitly; module defines: {choices}")
         return next(iter(self.kernels.values()))
+
+    @property
+    def has_orchestrator(self) -> bool:
+        return self.orchestrator is not None
+
+    def run(self, buffers: Mapping[str, Any], params: Mapping[str, Any]) -> None:
+        """Run the user-owned host orchestration entry point once."""
+        if self.orchestrator is None:
+            raise TritonCompatibilityError("This Triton module does not define solve(buffers, params)")
+        result = self.orchestrator(buffers, params)
+        if result is not None:
+            raise TritonCompatibilityError(
+                "Triton solve(buffers, params) must launch JIT kernels and return None"
+            )
+
+
+def validate_triton_solve(candidate: Any) -> Callable[[Mapping[str, Any], Mapping[str, Any]], Any] | None:
+    """Validate the shared native/compatibility host orchestration contract."""
+    if candidate is None:
+        return None
+    if isinstance(candidate, TritonKernel) or not callable(candidate):
+        raise TritonCompatibilityError(
+            "Triton solve must be a host function with signature solve(buffers, params), not a JIT kernel"
+        )
+    signature = inspect.signature(candidate)
+    parameters = list(signature.parameters.values())
+    if (
+        [parameter.name for parameter in parameters] != ["buffers", "params"]
+        or any(
+            parameter.kind
+            not in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            for parameter in parameters
+        )
+        or any(parameter.default is not inspect.Parameter.empty for parameter in parameters)
+    ):
+        raise TritonCompatibilityError(
+            "Triton host orchestration must use exactly: def solve(buffers, params)"
+        )
+    return candidate
 
 
 def compile_triton_source(source: str) -> CompiledTritonModule:
@@ -496,7 +645,8 @@ def compile_triton_source(source: str) -> CompiledTritonModule:
     kernels = {name: value for name, value in namespace.items() if isinstance(value, TritonKernel)}
     if not kernels:
         raise TritonCompatibilityError("Define at least one function decorated with @triton.jit")
-    return CompiledTritonModule(kernels)
+    orchestrator = validate_triton_solve(namespace.get("solve"))
+    return CompiledTritonModule(kernels, orchestrator)
 
 
 def execute_triton_kernel(

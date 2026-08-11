@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import os
 import unittest
+from unittest import mock
 
 from gpu_judge.engine import _SPECS_BY_ID, _make_cases
 from gpu_judge.runtimes.cuda_emulator import CudaSubsetError, starter_cuda_code
+from gpu_judge.runtimes.cuda_solutions import model_cuda_code
 from gpu_judge.runtimes.cuda_native import (
     BENCHMARK_ATTEMPTS,
     BENCHMARK_BUFFER_ELEMENTS,
@@ -13,11 +16,20 @@ from gpu_judge.runtimes.cuda_native import (
     _BENCHMARK_PARAMETER_OVERRIDES,
     _benchmark_workload,
     _benchmark_timings,
+    _native_execution_environment,
+    _validate_native_source,
     build_native_translation_unit,
 )
 
 
 class NativeCudaHarnessTests(unittest.TestCase):
+    def test_translation_unit_exposes_cuda_math_constants(self) -> None:
+        source = model_cuda_code("row_softmax")
+        cases = _make_cases(_SPECS_BY_ID["row_softmax"])
+        unit = build_native_translation_unit(source, cases, "row_softmax")
+        self.assertIn("#include <math_constants.h>", unit)
+        self.assertIn("CUDART_INF_F", unit)
+
     def test_builds_real_cuda_harness_for_curriculum_starter(self):
         cases = _make_cases(_SPECS_BY_ID["vector_add"])
         unit = build_native_translation_unit(
@@ -35,6 +47,60 @@ class NativeCudaHarnessTests(unittest.TestCase):
         source = "__global__ void kernel(const float* x, float* out, int n) {}"
         with self.assertRaisesRegex(CudaSubsetError, "requires the editable"):
             build_native_translation_unit(source, _make_cases(_SPECS_BY_ID["vector_copy"]))
+
+    def test_native_runner_accepts_multiple_kernels_and_scratch_allocation(self):
+        source = r'''
+__global__ void copy_kernel(const float* x, float* scratch, int n) {
+    int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) scratch[i] = x[i];
+}
+
+__global__ void finish_kernel(const float* scratch, float* out, int n) {
+    int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) out[i] = scratch[i];
+}
+
+extern "C" void solve(const float* x, float* out, int n) {
+    float* scratch = nullptr;
+    cudaMalloc(&scratch, n * sizeof(float));
+    copy_kernel<<<(n + 127) / 128, 128>>>(x, scratch, n);
+    finish_kernel<<<(n + 127) / 128, 128>>>(scratch, out, n);
+    cudaFree(scratch);
+}
+'''
+        parameters = _validate_native_source(source)
+        self.assertEqual([parameter.name for parameter in parameters], ["x", "out", "n"])
+
+    def test_benchmark_warms_submitted_solve_before_measured_attempts(self):
+        cases = _make_cases(_SPECS_BY_ID["vector_copy"])
+        unit = build_native_translation_unit(
+            starter_cuda_code("vector_copy"), cases, task_id="vector_copy"
+        )
+        benchmark = unit[unit.index("void run_kernelforge_benchmark()") :]
+        self.assertLess(benchmark.index("::solve("), benchmark.index("cudaEventCreate(&started)"))
+
+    def test_benchmark_validates_every_timed_output_fingerprint(self):
+        cases = _make_cases(_SPECS_BY_ID["vector_add"])
+        unit = build_native_translation_unit(
+            starter_cuda_code("vector_add"), cases, task_id="vector_add"
+        )
+
+        self.assertIn("kernelforge_fingerprint_buffer", unit)
+        self.assertIn("kf_expected_out", unit)
+        self.assertIn("kf_actual_out", unit)
+        self.assertIn("benchmark output fingerprint changed for out", unit)
+        attempt = unit[unit.index("for (int attempt = 0;") :]
+        self.assertLess(
+            attempt.index("cudaEventElapsedTime"),
+            attempt.index("kernelforge_fingerprint(d_out"),
+        )
+
+    def test_timed_execution_does_not_inherit_cuda_launch_blocking(self):
+        with mock.patch.dict(os.environ, {"CUDA_LAUNCH_BLOCKING": "1", "KF_TEST": "yes"}):
+            environment = _native_execution_environment()
+
+        self.assertNotIn("CUDA_LAUNCH_BLOCKING", environment)
+        self.assertEqual(environment["KF_TEST"], "yes")
 
     def test_rejects_oversized_source_before_cloud_compile(self):
         source = starter_cuda_code("vector_copy") + (" " * MAX_SOURCE_BYTES)

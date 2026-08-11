@@ -10,6 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from api.modal_costs import estimate_submission_cost
+from api.native_results import (
+    GPU_RUNTIME_IDS,
+    native_acceptance_error,
+    native_attestation_error,
+)
 from gpu_judge.engine import _SPECS_BY_ID
 from gpu_judge.performance import performance_spec
 
@@ -64,6 +69,18 @@ def _summary(row: sqlite3.Row) -> dict[str, Any]:
     spec = _SPECS_BY_ID.get(row["task_id"])
     is_cuda = row["runtime_id"] == "cuda"
     configured_limit = performance_spec(spec.operation).time_limit_ms if spec and is_cuda else None
+    stored_verdict = row["verdict"]
+    native_authority_error = None
+    if row["runtime_id"] in GPU_RUNTIME_IDS:
+        native_authority_error = native_attestation_error(
+            result, expected_runtime_id=row["runtime_id"]
+        )
+    native_error = None
+    if stored_verdict == "accepted" and row["runtime_id"] in GPU_RUNTIME_IDS:
+        native_error = native_acceptance_error(
+            result, expected_runtime_id=row["runtime_id"]
+        )
+    reported_verdict = "system_error" if native_error else stored_verdict
     summary = {
         "id": row["id"],
         "modal_job_id": row["modal_job_id"],
@@ -73,7 +90,11 @@ def _summary(row: sqlite3.Row) -> dict[str, Any]:
         "runtime_id": row["runtime_id"],
         "sanitizer_mode": row["sanitizer_mode"],
         "status": row["status"],
-        "verdict": row["verdict"],
+        "verdict": reported_verdict,
+        "native_authoritative": (
+            row["runtime_id"] in GPU_RUNTIME_IDS
+            and native_authority_error is None
+        ),
         "submitted_at": row["submitted_at"],
         "started_at": row["started_at"],
         "completed_at": row["completed_at"],
@@ -83,7 +104,11 @@ def _summary(row: sqlite3.Row) -> dict[str, Any]:
         "gpu_time_basis": benchmark.get("basis"),
         "time_limit_ms": benchmark.get("time_limit_ms", configured_limit) if is_cuda else None,
         "device": (result.get("cloud") or {}).get("device") if result else None,
-        "error": row["error"] or (result.get("error") if result else None),
+        "error": (
+            f"Stored acceptance is not an authoritative native result: {native_error}"
+            if native_error
+            else row["error"] or (result.get("error") if result else None)
+        ),
     }
     summary["cost_estimate"] = estimate_submission_cost(
         result, row["submitted_at"], row["completed_at"]
@@ -232,15 +257,15 @@ def mark_queued(submission_id: str) -> None:
         )
 
 
-def mark_completed(submission_id: str, result: dict[str, Any]) -> None:
-    if result.get("verdict") == "time_limit_exceeded":
-        verdict = "time_limit_exceeded"
-    elif result.get("success"):
-        verdict = "accepted"
-    elif result.get("tests"):
-        verdict = "wrong_answer"
-    else:
-        verdict = "runtime_error"
+def mark_completed(
+    submission_id: str, result: dict[str, Any], *, verdict: str
+) -> None:
+    """Persist a verdict already authenticated by the cloud orchestrator."""
+
+    if verdict not in {
+        "accepted", "wrong_answer", "time_limit_exceeded", "runtime_error"
+    }:
+        raise ValueError("mark_completed requires an authenticated terminal verdict")
     with _connect() as connection:
         connection.execute(
             """

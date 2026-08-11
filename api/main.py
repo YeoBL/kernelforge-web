@@ -18,8 +18,8 @@ from torch_judge.tasks import TASKS, get_task
 from torch_judge.topics import pytorch_topic
 from gpu_judge import get_gpu_task, list_gpu_tasks
 from gpu_judge.runtimes import runtime_capabilities, variant_for
-from gpu_judge.runtimes.cuda_emulator import CudaSubsetError, parse_cuda_program
-from gpu_judge.runtimes.cuda_native import MAX_SOURCE_BYTES
+from gpu_judge.runtimes.cuda_emulator import CudaSubsetError
+from gpu_judge.runtimes.cuda_native import MAX_SOURCE_BYTES, _validate_native_source
 from api.modal_cuda import (
     ModalCudaError,
     integration_status as modal_integration_status,
@@ -34,7 +34,11 @@ from api.cloud_submissions import (
 from api.submission_store import get_submission as get_stored_submission
 from api.submission_store import list_submissions as list_stored_submissions
 from api.modal_costs import estimate_submission_cost, monthly_cost_analytics
-from api.model_verification_report import load_batches, model_verification_records
+from api.model_verification_report import (
+    load_batches,
+    model_certification_summary,
+    model_verification_records,
+)
 from api.parser import get_all_solutions, get_all_templates
 from api.web_auth import (
     UserContext, WEB_MODE, normalize_username, require_admin, require_superadmin,
@@ -503,19 +507,15 @@ def gpu_task_details(task_id: str, response: Response, runtime_id: str = "cuda")
 
 @app.post("/api/gpu/submit/{task_id}")
 def submit_gpu_code(task_id: str, request: SubmitRequest, user: UserContext = Depends(require_user)):
-    runtime_id = request.runtime_id or "cuda"
     if len(request.code.encode("utf-8")) > MAX_SOURCE_BYTES:
         raise HTTPException(status_code=413, detail=f"Source is limited to {MAX_SOURCE_BYTES // 1000} KB")
-    if WEB_MODE:
-        raise HTTPException(
-            status_code=410,
-            detail="The web GPU simulator has been retired. Queue a native cloud submission instead.",
-        )
-    from gpu_judge.runtimes import execute_runtime
-
-    result = execute_runtime(task_id, request.code, runtime_id)
-    record_latest_submission(task_id, request.code, result, track="gpu", runtime_id=runtime_id)
-    return result
+    raise HTTPException(
+        status_code=410,
+        detail=(
+            "Local GPU checking has been retired. Queue a native Modal submission; "
+            "only an attested native result can be accepted."
+        ),
+    )
 
 
 @app.get("/api/gpu/cloud/modal/status")
@@ -541,11 +541,10 @@ def _enqueue_modal_cuda(task_id: str, request: ModalCudaRequest, user: UserConte
         raise HTTPException(status_code=400, detail="A valid idempotency key is required.")
     try:
         if request.runtime_id == "cuda":
-            program = parse_cuda_program(request.code)
-            if not program.owns_launch:
-                raise CudaSubsetError(
-                    "NVIDIA verification requires the editable `extern \"C\" void solve(...)` launcher"
-                )
+            # Validate the native entry-point contract directly.  The local
+            # compatibility parser intentionally models one kernel/launch and
+            # must not reject valid multi-kernel CUDA submitted to Modal.
+            _validate_native_source(request.code)
         parameters = {
             "task_id": task_id,
             "task_title": task["title"],
@@ -637,6 +636,7 @@ def modal_cuda_costs(user: UserContext = Depends(require_admin)):
     return {
         "analytics": monthly_cost_analytics(records),
         "model_solution_audits": load_batches(),
+        "model_solution_certification": model_certification_summary(),
     }
 
 

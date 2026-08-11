@@ -29,6 +29,10 @@
 #include <utility>
 #include <vector>
 
+// CUDA exposes this through its runtime math constants. Mirror it so model
+// kernels use the same robust sentinel in the local compatibility checker.
+inline constexpr float CUDART_INF_F = std::numeric_limits<float>::infinity();
+
 struct dim3 {
     unsigned int x;
     unsigned int y;

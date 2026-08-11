@@ -34,6 +34,30 @@ class SubmissionStoreTests(unittest.TestCase):
             sanitizer_mode="basic",
         )
 
+    @staticmethod
+    def _native_result(runtime_id: str = "cuda") -> dict:
+        return {
+            "runtime_id": runtime_id,
+            "success": True,
+            "passed": 30,
+            "total": 30,
+            "total_time_ms": 0.25,
+            "tests": [
+                {"name": f"case-{index}", "passed": True}
+                for index in range(30)
+            ],
+            "execution": {
+                "mode": "nvidia_cloud",
+                "authority": "modal_native",
+                "authoritative": True,
+            },
+            "cloud": {
+                "provider": "modal",
+                "runtime_id": runtime_id,
+                "device": "NVIDIA T4",
+            },
+        }
+
     def test_keeps_independent_submissions_for_the_same_problem(self):
         first = self._create("fc-first")
         second = self._create("fc-second")
@@ -45,13 +69,7 @@ class SubmissionStoreTests(unittest.TestCase):
 
     def test_refresh_persists_completed_result_and_source(self):
         submission = self._create("fc-complete")
-        result = {
-            "success": True,
-            "passed": 30,
-            "total": 30,
-            "total_time_ms": 0.25,
-            "cloud": {"device": "Tesla T4"},
-        }
+        result = self._native_result()
         with patch.object(
             cloud_submissions,
             "poll_verification",
@@ -78,6 +96,7 @@ class SubmissionStoreTests(unittest.TestCase):
                 "total_time_ms": 2641.0,
                 "tests": [{"passed": True}],
             },
+            verdict="time_limit_exceeded",
         )
 
         stored = submission_store.get_submission(submission["id"])
@@ -96,12 +115,29 @@ class SubmissionStoreTests(unittest.TestCase):
         )
         submission_store.mark_completed(
             submission["id"],
-            {"success": True, "passed": 30, "total": 30, "total_time_ms": 42.0},
+            self._native_result("jax"),
+            verdict="accepted",
         )
         stored = submission_store.get_submission(submission["id"])
         self.assertEqual(stored["runtime_id"], "jax")
         self.assertIsNone(stored["time_limit_ms"])
         self.assertIsNone(stored["gpu_time_ms"])
+
+    def test_truthy_compatibility_result_cannot_be_accepted(self):
+        submission = self._create("fc-compat")
+        result = self._native_result()
+        result["execution"] = {"mode": "developer_compatibility"}
+        with patch.object(
+            cloud_submissions,
+            "poll_verification",
+            return_value={"status": "completed", "result": result},
+        ):
+            refreshed = cloud_submissions.refresh_submission(submission["id"])
+
+        self.assertEqual(refreshed["status"], "failed")
+        self.assertEqual(refreshed["verdict"], "system_error")
+        self.assertFalse(refreshed["native_authoritative"])
+        self.assertIn("authenticated as native", refreshed["error"])
 
     def test_refresh_stale_queued_submission_fails(self):
         submission = self._create("fc-stale")

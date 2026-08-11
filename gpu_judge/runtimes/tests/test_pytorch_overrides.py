@@ -1,0 +1,213 @@
+from __future__ import annotations
+
+import random
+import unittest
+from unittest.mock import patch
+
+import torch
+
+from gpu_judge.engine import _SPECS_BY_ID, _make_cases
+from gpu_judge.runtimes.model_solutions import model_solution_for
+from gpu_judge.runtimes.registry import execute_runtime
+
+
+def _solve(task_id: str, buffers: dict, params: dict):
+    namespace: dict = {}
+    exec(model_solution_for(task_id, "pytorch"), namespace)
+    return namespace["solve"](buffers, params)
+
+
+class PyTorchOverrideTests(unittest.TestCase):
+    def test_high_memory_algorithms_use_bounded_or_sparse_forms(self) -> None:
+        spmv = model_solution_for("sparse_matvec", "pytorch")
+        spmm = model_solution_for("sparse_dense_product", "pytorch")
+        nearest = model_solution_for("nearest_point", "pytorch")
+        sliding = model_solution_for("sliding_attention", "pytorch")
+
+        self.assertIn("scatter_add_", spmv)
+        self.assertNotIn("row_membership", spmv)
+        self.assertIn("sparse_csr_tensor", spmm)
+        self.assertNotIn("row_membership", spmm)
+        self.assertIn("chunk_size", nearest)
+        self.assertIn("xp.cdist", nearest)
+        self.assertIn("key_window", sliding)
+        self.assertNotIn("query @ key.T", sliding)
+
+    def test_fused_native_primitives_are_visible_in_model_solutions(self) -> None:
+        expected = {
+            "sigmoid_kernel": "xp.sigmoid",
+            "gelu_kernel": "functional.gelu",
+            "row_softmax": "xp.softmax",
+            "layer_norm": "functional.layer_norm",
+            "dense_attention": "scaled_dot_product_attention",
+            "causal_attention": "is_causal=True",
+            "grouped_query_attention": "enable_gqa=True",
+            "multihead_attention": "scaled_dot_product_attention",
+            "channel_group_norm": "functional.group_norm",
+        }
+        for task_id, fragment in expected.items():
+            with self.subTest(task=task_id):
+                self.assertIn(fragment, model_solution_for(task_id, "pytorch"))
+
+    def test_dtype_and_device_sensitive_references_are_explicit(self) -> None:
+        int8_source = model_solution_for("int8_matmul", "pytorch")
+        dequant_source = model_solution_for("groupwise_dequant", "pytorch")
+        self.assertIn("xp._int_mm", int8_source)
+        self.assertIn("to(xp.int8)", int8_source)
+        self.assertIn("padded_m = max(32", int8_source)
+        self.assertIn("((k + 31) // 32) * 32", int8_source)
+        self.assertIn("((n + 31) // 32) * 32", int8_source)
+        self.assertIn("xp._int_mm(left, right)[:m, :n]", int8_source)
+        self.assertIn("device=values.device", dequant_source)
+
+    def test_int8_matmul_satisfies_native_cuda_shape_requirements(self) -> None:
+        original_int_mm = torch._int_mm
+        observed_shapes: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+        def cuda_restricted_int_mm(left: torch.Tensor, right: torch.Tensor):
+            # Mirror the guards in ATen's CUDA implementation. This catches the
+            # small-matrix failure even when this regression runs on a CPU host.
+            self.assertGreater(left.shape[0], 16)
+            self.assertGreater(left.shape[1], 0)
+            self.assertEqual(left.shape[1] % 8, 0)
+            self.assertEqual(left.shape[1], right.shape[0])
+            self.assertGreater(right.shape[1], 0)
+            self.assertEqual(right.shape[1] % 8, 0)
+            # Modal's T4 rejected the ATen-legal 24x8 @ 8x8 shape, so this
+            # regression requires complete INT8 tensor-core tiles as well.
+            self.assertGreaterEqual(left.shape[0], 32)
+            self.assertGreaterEqual(left.shape[1], 32)
+            self.assertGreaterEqual(right.shape[1], 32)
+            self.assertEqual(left.shape[0] % 32, 0)
+            self.assertEqual(left.shape[1] % 32, 0)
+            self.assertEqual(right.shape[1] % 32, 0)
+            self.assertEqual(left.dtype, torch.int8)
+            self.assertEqual(right.dtype, torch.int8)
+            observed_shapes.append((tuple(left.shape), tuple(right.shape)))
+            return original_int_mm(left, right)
+
+        shapes = ((2, 3, 2), (3, 2, 3), (16, 7, 9), (17, 8, 8), (23, 9, 15))
+        with patch.object(torch, "_int_mm", side_effect=cuda_restricted_int_mm):
+            for m, k, n in shapes:
+                with self.subTest(shape=(m, k, n)):
+                    a = (torch.arange(m * k) % 13 - 6).reshape(m, k)
+                    b = (torch.arange(k * n) % 11 - 5).reshape(k, n)
+                    scale_a, scale_b = 0.125, 0.25
+                    actual = _solve(
+                        "int8_matmul",
+                        {"a": a, "b": b, "out": torch.zeros(m * n)},
+                        {
+                            "m": m,
+                            "k": k,
+                            "n": n,
+                            "scale_a": scale_a,
+                            "scale_b": scale_b,
+                        },
+                    )["out"].reshape(m, n)
+                    expected = (
+                        a.to(torch.int32) @ b.to(torch.int32)
+                    ).float() * scale_a * scale_b
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+        self.assertEqual(len(observed_shapes), len(shapes))
+
+    def test_vectorized_segmented_scan_matches_serial_reference(self) -> None:
+        rng = random.Random(20260811)
+        for n in (1, 2, 7, 31):
+            for _ in range(12):
+                values = [rng.randint(-9, 9) for _ in range(n)]
+                starts = [int(index == 0 or rng.random() < 0.25) for index in range(n)]
+                expected, running = [], 0
+                for value, start in zip(values, starts):
+                    if start:
+                        running = 0
+                    expected.append(running)
+                    running += value
+                result = _solve(
+                    "segmented_exclusive_scan",
+                    {
+                        "values": torch.tensor(values),
+                        "starts": torch.tensor(starts),
+                        "out": torch.zeros(n),
+                    },
+                    {"n": n},
+                )["out"]
+                self.assertEqual(result.tolist(), expected)
+
+    def test_vectorized_decimal_carry_matches_schoolbook_addition(self) -> None:
+        rng = random.Random(20260812)
+        for n in (1, 2, 9, 37):
+            for _ in range(12):
+                left = [rng.randrange(10) for _ in range(n)]
+                right = [rng.randrange(10) for _ in range(n)]
+                expected, carry = [], 0
+                for a, b in zip(left, right):
+                    total = a + b + carry
+                    expected.append(total % 10)
+                    carry = total // 10
+                expected.append(carry)
+                result = _solve(
+                    "decimal_digit_adder",
+                    {
+                        "a": torch.tensor(left),
+                        "b": torch.tensor(right),
+                        "out": torch.zeros(n + 1, dtype=torch.int64),
+                    },
+                    {"n": n},
+                )["out"]
+                self.assertEqual(result.tolist(), expected)
+
+    def test_changed_references_pass_shared_cases(self) -> None:
+        tasks = (
+            "stream_compaction", "sliding_attention", "sparse_matvec",
+            "int8_matmul", "nearest_point", "segmented_exclusive_scan",
+            "sparse_dense_product", "decimal_digit_adder",
+            "grouped_query_attention", "multihead_attention",
+        )
+        for task_id in tasks:
+            with self.subTest(task=task_id):
+                result = execute_runtime(
+                    task_id, model_solution_for(task_id, "pytorch"), "pytorch"
+                )
+                self.assertTrue(result["success"], result)
+
+    def test_transformer_constant_rows_ignore_layernorm_reduction_drift(self) -> None:
+        case = _make_cases(_SPECS_BY_ID["transformer_residual_block"])[12]
+        self.assertTrue(
+            all(
+                len(set(case["buffers"]["x"][start:start + case["params"]["dim"]])) == 1
+                for start in range(
+                    0, len(case["buffers"]["x"]), case["params"]["dim"]
+                )
+            )
+        )
+        buffers = {
+            name: torch.tensor(values)
+            for name, values in case["buffers"].items()
+        }
+        original_layer_norm = torch.nn.functional.layer_norm
+
+        def noisy_constant_layer_norm(input_tensor, *args, **kwargs):
+            normalized = original_layer_norm(input_tensor, *args, **kwargs)
+            constant = (input_tensor == input_tensor[:, :1]).all(dim=1, keepdim=True)
+            # Reproduce the small nonzero residue observed in native CUDA case 13.
+            return torch.where(constant, normalized + 1.0e-5, normalized)
+
+        with patch.object(
+            torch.nn.functional,
+            "layer_norm",
+            side_effect=noisy_constant_layer_norm,
+        ):
+            actual = _solve(
+                "transformer_residual_block", buffers, dict(case["params"])
+            )["out"]
+
+        expected = torch.tensor(case["expected"]["out"], dtype=actual.dtype)
+        torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-6)
+        source = model_solution_for("transformer_residual_block", "pytorch")
+        self.assertIn("constant_rows", source)
+        self.assertIn("xp.zeros_like(normalized)", source)
+
+
+if __name__ == "__main__":
+    unittest.main()

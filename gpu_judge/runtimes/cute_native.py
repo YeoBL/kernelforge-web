@@ -65,6 +65,8 @@ def _load_solve(source: str) -> tuple[Any, tempfile.TemporaryDirectory[str]]:
 def execute_native_cute(
     source: str,
     cases: Sequence[Mapping[str, Any]],
+    *,
+    task_id: str | None = None,
 ) -> dict[str, Any]:
     """Compile a genuine CuTe DSL submission and run every fixture on CUDA."""
 
@@ -101,6 +103,18 @@ def execute_native_cute(
                 name: torch.tensor(list(values), device="cuda")
                 for name, values in case["buffers"].items()
             }
+            if task_id == "integer_matrix_power":
+                # Exponentiation-by-squaring needs two n-by-n matrices in
+                # addition to the public output. They are real CUDA tensors,
+                # not simulator-only Python storage.
+                scratch_elements = int(case["params"]["n"]) ** 2
+                for scratch_name in ("scratch_base", "scratch_result"):
+                    if scratch_name in names:
+                        tensors[scratch_name] = torch.empty(
+                            scratch_elements,
+                            dtype=tensors["out"].dtype,
+                            device="cuda",
+                        )
             arguments: list[Any] = []
             unknown: list[str] = []
             for name in names:
@@ -120,7 +134,18 @@ def execute_native_cute(
                     )
                 with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
                     compiled = cute.compile(solve, *arguments)
-                    compiled(*arguments)
+                    # Constexpr arguments specialize the host program at
+                    # compile time and are intentionally absent from the JIT
+                    # executor's runtime ABI.
+                    runtime_arguments = [
+                        argument
+                        for name, argument in zip(names, arguments)
+                        if not (
+                            task_id == "integer_matrix_power"
+                            and name == "exponent"
+                        )
+                    ]
+                    compiled(*runtime_arguments)
                     torch.cuda.synchronize()
                 elapsed_ms = (time.perf_counter() - started) * 1000
                 compile_time_ms += elapsed_ms

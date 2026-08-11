@@ -135,12 +135,13 @@ export default function AdminPage() {
               <thead className="bg-[#191919] text-xs uppercase tracking-wide text-gray-500"><tr><th className="px-5 py-3">Account</th><th className="px-5 py-3">Role</th><th className="px-5 py-3">Monthly limit</th><th className="px-5 py-3">Status</th></tr></thead>
               <tbody className="divide-y divide-[#353535]">
                 {users.map(account => {
-                  const protectedAccount = account.is_superadmin || (!user.is_superadmin && account.is_admin);
+                  const protectedQuota = !user.is_superadmin && account.is_admin;
+                  const protectedStatus = account.is_superadmin || (!user.is_superadmin && account.is_admin);
                   return <tr key={account.id}>
                     <td className="px-5 py-4"><Link href={`/profile?username=${encodeURIComponent(account.username)}`} className="font-medium text-gray-100 hover:text-cyan-300">{account.username}</Link><p className="mt-1 text-xs text-gray-500">{account.email}</p><p className="mt-1 font-mono text-[10px] text-gray-700">{account.id.slice(0, 12)}</p></td>
                     <td className="px-5 py-4"><RoleControl account={account} canManageRoles={user.is_superadmin} onChange={isAdmin => void updateUser(account, { is_admin: isAdmin })} /></td>
-                    <td className="px-5 py-4"><input aria-label={`Monthly limit for ${account.username}`} disabled={protectedAccount} type="number" min="1" value={account.monthly_submission_limit} onChange={event => setUsers(previous => previous.map(item => item.id === account.id ? { ...item, monthly_submission_limit: Number(event.target.value) } : item))} onBlur={event => void updateUser(account, { monthly_submission_limit: Number(event.currentTarget.value) })} className="w-24 rounded border border-[#484848] bg-[#171717] px-3 py-1.5 disabled:cursor-not-allowed disabled:opacity-40" /></td>
-                    <td className="px-5 py-4"><button disabled={protectedAccount} className={`rounded px-3 py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-40 ${account.suspended_at ? 'bg-rose-500/15 text-rose-200' : 'bg-emerald-500/10 text-emerald-200'}`} onClick={() => void updateUser(account, { suspended: !account.suspended_at })}>{account.suspended_at ? 'Suspended' : 'Active'}</button></td>
+                    <td className="px-5 py-4"><input aria-label={`Monthly limit for ${account.username}`} disabled={protectedQuota} type="number" min="1" value={account.monthly_submission_limit} onChange={event => setUsers(previous => previous.map(item => item.id === account.id ? { ...item, monthly_submission_limit: Number(event.target.value) } : item))} onBlur={event => void updateUser(account, { monthly_submission_limit: Number(event.currentTarget.value) })} className="w-24 rounded border border-[#484848] bg-[#171717] px-3 py-1.5 disabled:cursor-not-allowed disabled:opacity-40" /></td>
+                    <td className="px-5 py-4"><button disabled={protectedStatus} className={`rounded px-3 py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-40 ${account.suspended_at ? 'bg-rose-500/15 text-rose-200' : 'bg-emerald-500/10 text-emerald-200'}`} onClick={() => void updateUser(account, { suspended: !account.suspended_at })}>{account.suspended_at ? 'Suspended' : 'Active'}</button></td>
                   </tr>;
                 })}
               </tbody>
@@ -169,7 +170,26 @@ function RoleControl({ account, canManageRoles, onChange }: { account: AdminUser
   if (!canManageRoles || account.is_superadmin) {
     return <span className={`rounded border px-3 py-1.5 text-xs ${account.is_superadmin ? 'border-amber-500/30 bg-amber-500/10 text-amber-200' : 'border-[#484848] text-gray-300'}`}>{label}</span>;
   }
-  return <button className="rounded border border-[#484848] px-3 py-1.5 text-xs hover:bg-white/5" onClick={() => onChange(!account.is_admin)}>{label}</button>;
+  return (
+    <select
+      aria-label={`Role for ${account.username}`}
+      className="rounded border border-[#484848] bg-[#171717] px-3 py-1.5 text-xs text-gray-200 outline-none focus:border-amber-400 focus:ring-2 focus:ring-amber-400/20"
+      value={account.is_admin ? 'administrator' : 'user'}
+      onChange={event => {
+        const nextIsAdmin = event.target.value === 'administrator';
+        if (nextIsAdmin === account.is_admin) return;
+        const nextRole = nextIsAdmin ? 'administrator' : 'user';
+        if (window.confirm(`Change ${account.username}'s role from ${label.toLowerCase()} to ${nextRole}?`)) {
+          onChange(nextIsAdmin);
+        } else {
+          event.target.value = account.is_admin ? 'administrator' : 'user';
+        }
+      }}
+    >
+      <option value="user">User</option>
+      <option value="administrator">Administrator</option>
+    </select>
+  );
 }
 
 function describeAuditEvent(event: AuditEvent) {

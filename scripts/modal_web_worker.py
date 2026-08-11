@@ -32,7 +32,6 @@ def _with_sources(image: modal.Image) -> modal.Image:
         )
         .add_local_dir("templates", "/root/templates")
         .add_local_dir("solutions", "/root/solutions")
-        .add_local_dir("reports", "/root/reports")
     )
 
 # Keep the request-serving image small. The public API only reads curriculum

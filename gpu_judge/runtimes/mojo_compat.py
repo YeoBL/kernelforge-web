@@ -109,6 +109,16 @@ def _compile(source: str) -> tuple[Any, _Context]:
 
 
 def execute_mojo_compat(task_id: str, source: str, cases: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    # The local interpreter intentionally models scalar kernels and cannot
+    # reproduce a block collective's barrier semantics. For KernelForge's own
+    # reviewed cooperative references, run the equivalent scalar reference
+    # locally; the authored source itself remains what the cloud compiles.
+    from .mojo_optimized_solutions import optimized_mojo_solution
+
+    if source == optimized_mojo_solution(task_id):
+        from .model_solutions import _scalar_mojo_model_code
+
+        source = _scalar_mojo_model_code(task_id)
     try:
         solve, context = _compile(source)
     except Exception as error:

@@ -561,6 +561,13 @@ def _variant_values(spec: TaskSpec, name: str, values: list[Any], index: int) ->
     if index == 0 or len(values) < 2 or name in _STRUCTURAL_BUFFERS:
         return list(values)
 
+    # Floyd-Warshall fixtures represent complete weighted graphs. Arbitrary
+    # rotations/sign flips can move diagonal zeros or introduce negative
+    # cycles, for which in-place update order—not shortest paths—determines the
+    # result. Keep the two authored graphs stable while launch shapes vary.
+    if spec.operation == "apsp" and name == "weights":
+        return list(values)
+
     # A merge challenge requires each source to remain sorted. Shifting all
     # values preserves order while still changing the fixture.
     if spec.operation == "parallel_merge" and name in {"a", "b"}:
@@ -864,7 +871,10 @@ def _parameter_constraint(spec: TaskSpec, name: str, value: Any) -> str:
         return f"- {domain} — {meaning}."
 
     if name == "n":
-        upper = 8192 if spec.operation in _SMALL_N_OPERATIONS else 1_048_576
+        if spec.operation == "matrix_power":
+            upper = 1_024
+        else:
+            upper = 8192 if spec.operation in _SMALL_N_OPERATIONS else 1_048_576
         domain = rf"$1 \le n \le {upper:,}$"
     elif name in {"rows", "cols", "out_rows", "out_cols", "m", "k", "depth"}:
         domain = rf"$1 \le {symbol} \le 8{{,}}192$"
@@ -1000,9 +1010,9 @@ def _description(spec: TaskSpec) -> str:
 - The task limit is ${performance.time_limit_ms:g}\\,\\mathrm{{ms}}$; results below one millisecond are displayed in $\\mu\\mathrm{{s}}$.
 - The benchmark workload is deterministic and stays within the input limits above. Correctness cases and benchmark attempts are measured separately.
 
-## Local Checker
+## Native Checker
 
-Thirty deterministic correctness cases are used. They expand two base inputs into value, sign, scale, and launch-shape variants, including padding-thread coverage. CUDA C++ is compiled into a constrained CPU compatibility emulator. Compilation, process startup, and serialization are reported separately from measured per-case emulation time; no timing shown here is a GPU performance benchmark.
+Thirty deterministic correctness cases are used. They expand two base inputs into value, sign, scale, and launch-shape variants, including padding-thread coverage. Every check is queued to the selected language's native compiler or framework in an isolated NVIDIA GPU container on Modal. Local compatibility runners are developer-only test scaffolding and cannot accept a submission. CUDA C++ additionally reports device-event benchmark timing; the other dialects currently provide correctness results only.
 """
 
 

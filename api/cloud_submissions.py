@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from api.modal_cuda import ModalCudaError, poll_verification, submit_verification
+from api.native_results import native_submission_verdict
 from api.submission_store import (
     active_submission_ids,
     create_submission,
@@ -75,7 +76,16 @@ def refresh_submission(submission_id: str) -> dict[str, Any] | None:
             if not isinstance(result, dict):
                 mark_failed(submission_id, "Modal returned an invalid grading result.")
             else:
-                mark_completed(submission_id, result)
+                verdict, authority_error = native_submission_verdict(
+                    result, expected_runtime_id=submission["runtime_id"]
+                )
+                if authority_error:
+                    mark_failed(
+                        submission_id,
+                        f"Modal result could not be authenticated as native: {authority_error}",
+                    )
+                else:
+                    mark_completed(submission_id, result, verdict=verdict)
         elif response["status"] == "queued":
             if _is_stale_queue(submission):
                 mark_failed(

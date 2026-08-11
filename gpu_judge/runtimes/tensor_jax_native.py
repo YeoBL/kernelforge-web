@@ -15,10 +15,14 @@ class JaxNativeAdapter:
     allowed_imports = frozenset({"jax", "jax.numpy", "numpy", "math"})
 
     def __init__(self) -> None:
+        # Keep matrix products in full FP32 precision instead of permitting
+        # TF32-style reduced mantissas in XLA/cuBLAS.
+        jax.config.update("jax_default_matmul_precision", "highest")
         devices = jax.devices("gpu")
         if not devices:
             raise RuntimeError("JAX did not detect a GPU device.")
         self.device = devices[0]
+        self._compiled: dict[tuple[tuple[str, Any], ...], Any] = {}
         self.descriptor = RuntimeDescriptor(
             id="jax",
             label="JAX",
@@ -56,7 +60,18 @@ class JaxNativeAdapter:
         return jax
 
     def tensor(self, values: list[Any]) -> Any:
-        return jax.device_put(jnp.asarray(values), self.device)
+        # JAX defaults Python integers to signed 32-bit values. Preserve the
+        # curriculum's full unsigned domain (notably UINT32_MAX in radix sort)
+        # without changing the ordinary signed integer fixtures.
+        dtype = None
+        if values and all(isinstance(value, (int, np.integer)) for value in values):
+            low = min(int(value) for value in values)
+            high = max(int(value) for value in values)
+            if low >= 0 and high > np.iinfo(np.int32).max:
+                if high > np.iinfo(np.uint32).max:
+                    raise OverflowError("Integer fixture exceeds JAX's supported uint32 domain")
+                dtype = jnp.uint32
+        return jax.device_put(jnp.asarray(values, dtype=dtype), self.device)
 
     def values(self, value: Any) -> list[Any]:
         return np.asarray(jax.device_get(value)).reshape(-1).tolist()
@@ -64,6 +79,29 @@ class JaxNativeAdapter:
     def synchronize(self) -> None:
         # Outputs are explicitly synchronized by device_get() in values().
         return None
+
+    def invoke(
+        self,
+        solve: Any,
+        buffers: Mapping[str, Any],
+        params: Mapping[str, Any],
+    ) -> Any:
+        """Compile each shape/configuration as a genuine XLA computation.
+
+        Scalar task parameters control shapes, slices, and Python loop bounds,
+        so they must remain static. Closing over a fresh plain-Python mapping
+        gives XLA those constants while buffers stay device-valued arguments.
+        """
+
+        key = tuple(sorted(params.items()))
+        compiled = self._compiled.get(key)
+        if compiled is None:
+            static_params = dict(params)
+            compiled = jax.jit(
+                lambda device_buffers: solve(device_buffers, static_params)
+            )
+            self._compiled[key] = compiled
+        return compiled(buffers)
 
 
 def execute_jax_code(code: str, cases: Sequence[Mapping[str, Any]]) -> dict[str, Any]:

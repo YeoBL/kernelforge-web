@@ -16,6 +16,8 @@ def main() -> int:
 
         result = execute_code(task_id, code)
     elif checker == "gpu":
+        # Developer unit-test scaffolding only.  No deployed GPU endpoint calls
+        # this branch, and execute_runtime marks the result non-authoritative.
         from gpu_judge.runtimes import execute_runtime
 
         result = execute_runtime(task_id, code, str(payload.get("runtime_id", "")))

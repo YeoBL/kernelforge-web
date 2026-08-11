@@ -32,6 +32,22 @@ Browser
 
 The public repository intentionally excludes production database migrations, credentials, account data, grading records, and environment-specific deployment state.
 
+## Native grading authority
+
+Every learner-facing GPU check is an asynchronous Modal job using the selected
+native compiler or framework on an NVIDIA GPU: CUDA, Triton, PyTorch, JAX,
+Mojo, or CuTe DSL. The API accepts a result only when it contains the native
+Modal authority attestation, the matching runtime and device metadata, and all
+30 passing correctness cases.
+
+CPU compatibility interpreters remain in the repository solely as fast
+developer unit-test scaffolding. They are not exposed as a check or submission
+path and cannot produce learner acceptance, model-solution readiness,
+calibration eligibility, or leaderboard baselines. CUDA is currently the only
+dialect with performance-valid results; its baseline evidence must additionally
+contain native CUDA-event timing provenance and pass the reference certification
+gate.
+
 ## Local development
 
 Prerequisites:

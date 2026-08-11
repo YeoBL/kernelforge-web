@@ -36,6 +36,155 @@ def _jit(function: Callable[..., Any] | None = None, **_options: Any) -> Any:
     return function
 
 
+def _fori_loop(lower: int, upper: int, body: Callable[[int, Any], Any], value: Any) -> Any:
+    state = value
+    for index in range(int(lower), int(upper)):
+        state = body(index, state)
+    return state
+
+
+def _dynamic_slice_in_dim(
+    operand: Any,
+    start_index: int,
+    slice_size: int,
+    *,
+    axis: int = 0,
+) -> np.ndarray:
+    """NumPy equivalent of ``jax.lax.dynamic_slice_in_dim`` for local checks."""
+
+    array = np.asarray(operand)
+    slices = [slice(None)] * array.ndim
+    start = int(start_index)
+    slices[int(axis)] = slice(start, start + int(slice_size))
+    return array[tuple(slices)]
+
+
+def _scan(
+    body: Callable[[Any, Any], tuple[Any, Any]],
+    initial: Any,
+    values: Any,
+    *,
+    reverse: bool = False,
+) -> tuple[Any, np.ndarray]:
+    arrays = tuple(np.asarray(item) for item in values) if isinstance(values, tuple) else (np.asarray(values),)
+    indices = range(len(arrays[0]) - 1, -1, -1) if reverse else range(len(arrays[0]))
+    state = initial
+    outputs: list[Any] = []
+    for index in indices:
+        item = tuple(array[index] for array in arrays)
+        if len(item) == 1:
+            item = item[0]
+        state, output = body(state, item)
+        outputs.append(output)
+    if reverse:
+        outputs.reverse()
+    return state, np.stack(outputs, axis=0)
+
+
+def _while_loop(
+    condition: Callable[[Any], Any],
+    body: Callable[[Any], Any],
+    value: Any,
+) -> Any:
+    state = value
+    while bool(np.asarray(condition(state))):
+        state = body(state)
+    return state
+
+
+def _top_k(values: Any, k: int) -> tuple[np.ndarray, np.ndarray]:
+    array = np.asarray(values)
+    order = np.argsort(-array, axis=-1, kind="stable")[..., : int(k)]
+    selected = np.take_along_axis(array, order, axis=-1)
+    return selected, order
+
+
+def _conv_general_dilated(
+    lhs: Any,
+    rhs: Any,
+    window_strides: tuple[int, ...],
+    padding: tuple[tuple[int, int], ...],
+    *,
+    dimension_numbers: tuple[str, str, str],
+    feature_group_count: int = 1,
+) -> np.ndarray:
+    """Small NumPy oracle for the generated one-, two-, and three-D models."""
+
+    inputs = np.asarray(lhs)
+    weights = np.asarray(rhs)
+    if any(stride != 1 for stride in window_strides):
+        raise NotImplementedError("JAX compatibility convolution supports unit strides only")
+
+    if dimension_numbers == ("NWC", "WIO", "NWC"):
+        padded = np.pad(inputs, ((0, 0), padding[0], (0, 0)))
+        output = np.zeros(
+            (inputs.shape[0], inputs.shape[1], weights.shape[2]),
+            dtype=np.result_type(inputs, weights),
+        )
+        for tap in range(weights.shape[0]):
+            window = padded[:, tap : tap + inputs.shape[1], :]
+            if feature_group_count == inputs.shape[2] and weights.shape[1] == 1:
+                output += window * weights[tap, 0, :]
+            else:
+                output += np.einsum("bwi,io->bwo", window, weights[tap])
+        return output
+
+    if dimension_numbers == ("NHWC", "HWIO", "NHWC"):
+        padded = np.pad(inputs, ((0, 0), padding[0], padding[1], (0, 0)))
+        output = np.zeros(
+            (*inputs.shape[:3], weights.shape[3]),
+            dtype=np.result_type(inputs, weights),
+        )
+        for row in range(weights.shape[0]):
+            for col in range(weights.shape[1]):
+                window = padded[
+                    :, row : row + inputs.shape[1], col : col + inputs.shape[2], :
+                ]
+                output += np.einsum("bhwi,io->bhwo", window, weights[row, col])
+        return output
+
+    if dimension_numbers == ("NDHWC", "DHWIO", "NDHWC"):
+        padded = np.pad(
+            inputs, ((0, 0), padding[0], padding[1], padding[2], (0, 0))
+        )
+        output = np.zeros(
+            (*inputs.shape[:4], weights.shape[4]),
+            dtype=np.result_type(inputs, weights),
+        )
+        for depth in range(weights.shape[0]):
+            for row in range(weights.shape[1]):
+                for col in range(weights.shape[2]):
+                    window = padded[
+                        :,
+                        depth : depth + inputs.shape[1],
+                        row : row + inputs.shape[2],
+                        col : col + inputs.shape[3],
+                        :,
+                    ]
+                    output += np.einsum(
+                        "bdhwi,io->bdhwo", window, weights[depth, row, col]
+                    )
+        return output
+
+    raise NotImplementedError(
+        f"Unsupported JAX compatibility convolution layout: {dimension_numbers}"
+    )
+
+
+def _segment_min(data: Any, segment_ids: Any, num_segments: int) -> np.ndarray:
+    values = np.asarray(data)
+    result = np.full(int(num_segments), np.inf, dtype=values.dtype)
+    np.minimum.at(result, np.asarray(segment_ids, dtype=np.int64), values)
+    return result
+
+
+def _segment_sum(data: Any, segment_ids: Any, num_segments: int) -> np.ndarray:
+    values = np.asarray(data)
+    result = np.zeros((int(num_segments),) + values.shape[1:], dtype=values.dtype)
+    np.add.at(result, np.asarray(segment_ids, dtype=np.int64), values)
+    return result
+
+
 class _JaxFacade(SimpleNamespace):
     """Small module-like object sufficient for normal import statements."""
 
@@ -54,7 +203,14 @@ JAX_FACADE = _JaxFacade(
     lax=SimpleNamespace(
         stop_gradient=lambda x: x,
         select=lambda pred, on_true, on_false: np.where(pred, on_true, on_false),
+        fori_loop=_fori_loop,
+        dynamic_slice_in_dim=_dynamic_slice_in_dim,
+        scan=_scan,
+        while_loop=_while_loop,
+        top_k=_top_k,
+        conv_general_dilated=_conv_general_dilated,
     ),
+    ops=SimpleNamespace(segment_min=_segment_min, segment_sum=_segment_sum),
 )
 
 
@@ -85,6 +241,11 @@ class JaxCompatAdapter:
         fromlist: Sequence[str],
         level: int,
     ) -> Any:
+        # NumPy lazily imports private implementation modules while executing
+        # ordinary public reductions/FFT operations. User source still passes
+        # the AST allowlist above; this branch serves only NumPy's own imports.
+        if not level and name.startswith("numpy."):
+            return __import__(name, globals_, locals_, fromlist, 0)
         if level or name not in self.allowed_imports:
             raise ImportError(f"Import '{name}' is unavailable in JAX compatibility mode")
         if name == "math":

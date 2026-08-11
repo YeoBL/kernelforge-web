@@ -1,0 +1,195 @@
+from __future__ import annotations
+
+import ast
+import unittest
+
+from gpu_judge.engine import _SPECS
+from gpu_judge.runtimes.registry import execute_runtime
+from gpu_judge.runtimes.triton_compat import compile_triton_source
+from gpu_judge.runtimes.triton_solutions import triton_solution_for
+
+
+class AuthoredTritonSolutionTests(unittest.TestCase):
+    def test_every_authored_override_passes_local_compatibility_cases(self) -> None:
+        authored = 0
+        for spec in _SPECS:
+            source = triton_solution_for(spec.id)
+            if source is None:
+                continue
+            authored += 1
+            with self.subTest(task=spec.id):
+                result = execute_runtime(spec.id, source, "triton")
+                self.assertTrue(result["success"], result)
+        self.assertGreaterEqual(authored, 30)
+
+    def test_authored_modules_use_explicit_orchestration_and_jit_helpers(self) -> None:
+        for spec in _SPECS:
+            source = triton_solution_for(spec.id)
+            if source is None:
+                continue
+            with self.subTest(task=spec.id):
+                compiled = compile_triton_source(source)
+                self.assertTrue(compiled.has_orchestrator)
+                self.assertTrue(compiled.kernels)
+                self.assertIn("def solve(buffers, params):", source)
+
+    def test_jit_helpers_do_not_retain_python_container_algorithms(self) -> None:
+        forbidden_nodes = (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp, ast.Lambda)
+        forbidden_calls = {"sorted", "set", "reversed", "enumerate"}
+        forbidden_methods = {"append", "add"}
+        for spec in _SPECS:
+            source = triton_solution_for(spec.id)
+            if source is None:
+                continue
+            tree = ast.parse(source)
+            for function in (node for node in tree.body if isinstance(node, ast.FunctionDef) and node.decorator_list):
+                with self.subTest(task=spec.id, helper=function.name):
+                    self.assertFalse(any(isinstance(node, forbidden_nodes) for node in ast.walk(function)))
+                    self.assertFalse(
+                        any(
+                            isinstance(node, ast.Call)
+                            and isinstance(node.func, ast.Name)
+                            and node.func.id in forbidden_calls
+                            for node in ast.walk(function)
+                        )
+                    )
+                    self.assertFalse(
+                        any(
+                            isinstance(node, ast.Call)
+                            and isinstance(node.func, ast.Attribute)
+                            and node.func.attr in forbidden_methods
+                            for node in ast.walk(function)
+                        )
+                    )
+
+    def test_high_impact_families_use_native_triton_primitives(self) -> None:
+        expected = {
+            "row_softmax": ("tl.max", "tl.sum", "tl.arange"),
+            "layer_norm": ("tl.sum", "tl.arange"),
+            "stream_compaction": ("tl.cumsum", "tl.sum"),
+            "segmented_exclusive_scan": ("tl.associative_scan",),
+            "dense_attention": ("tl.sum", "tl.static_range"),
+            "parallel_sort": ("tl.sort",),
+            "expert_router": ("tl.argmax", "router_normalize_kernel"),
+            "bfs_edge_relaxation": ("tl.atomic_min",),
+        }
+        for task_id, fragments in expected.items():
+            source = triton_solution_for(task_id)
+            assert source is not None
+            with self.subTest(task=task_id):
+                for fragment in fragments:
+                    self.assertIn(fragment, source)
+
+    def test_static_ranges_never_depend_on_runtime_loads_or_program_ids(self) -> None:
+        for spec in _SPECS:
+            source = triton_solution_for(spec.id)
+            if source is None:
+                continue
+            tree = ast.parse(source)
+            for call in (
+                node
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "tl"
+                and node.func.attr == "static_range"
+            ):
+                rendered = ast.unparse(call)
+                with self.subTest(task=spec.id, call=rendered):
+                    self.assertNotIn("tl.load", rendered)
+                    self.assertNotIn("tl.program_id", rendered)
+
+    def test_non_baseline_families_are_explicitly_marked(self) -> None:
+        teaching_tasks = {
+            "stream_compaction",
+            "segmented_exclusive_scan",
+            "sparse_matvec",
+            "sparse_dense_product",
+            "parallel_sort",
+            "top_k",
+            "merge_sorted_buffers",
+            "nucleus_filter",
+            "unsigned_radix_sort",
+            "dense_attention",
+            "causal_attention",
+            "sliding_attention",
+            "alibi_attention",
+            "decayed_causal_attention",
+            "sink_augmented_attention",
+            "kernelized_attention",
+            "quantized_cache_attention",
+            "grouped_query_attention",
+            "multihead_attention",
+            "multihead_cross_attention",
+            "all_pairs_paths",
+            "transformer_residual_block",
+            "gated_transformer_block",
+        }
+        for task_id in teaching_tasks:
+            source = triton_solution_for(task_id)
+            assert source is not None
+            with self.subTest(task=task_id):
+                self.assertIn("KF_TEACHING_REFERENCE", source)
+
+    def test_emitted_models_avoid_version_specific_math_namespaces(self) -> None:
+        from gpu_judge.runtimes.model_solutions import model_solution_for
+
+        forbidden = ("tl.tanh", "tl.pi", "tl.libdevice", "tl.math")
+        for spec in _SPECS:
+            source = model_solution_for(spec.id, "triton")
+            with self.subTest(task=spec.id):
+                for fragment in forbidden:
+                    self.assertNotIn(fragment, source)
+                self.assertNotIn("**", source)
+
+    def test_layer_norm_references_use_anchor_relative_centering(self) -> None:
+        for task_id in ("layer_norm", "transformer_residual_block"):
+            source = triton_solution_for(task_id)
+            assert source is not None
+            with self.subTest(task=task_id):
+                self.assertIn("offset_values", source)
+                self.assertIn("constant_row", source)
+
+    def test_authoritative_native_failures_have_authored_container_free_sources(self) -> None:
+        failed_tasks = {
+            "conv1d", "blur1d", "max_pool2d", "nbody_acceleration", "conv2d",
+            "conv3d", "gaussian_blur2d", "integer_matrix_power",
+            "feature_batch_norm", "range_sum_1d", "fixed_window_max_sum",
+            "rotary_pairs", "expert_router", "swiglu_mlp", "low_rank_adapter",
+            "channel_group_norm", "preference_pair_loss",
+            "group_relative_objective", "gae_reverse_scan", "flocking_step",
+        }
+        for task_id in failed_tasks:
+            source = triton_solution_for(task_id)
+            assert source is not None
+            tree = ast.parse(source)
+            with self.subTest(task=task_id):
+                self.assertNotIn("tl.topk", source)
+                self.assertNotIn("tl.log1p", source)
+                self.assertNotIn("**", source)
+                self.assertFalse(any(isinstance(node, ast.Continue) for node in ast.walk(tree)))
+                self.assertFalse(
+                    any(isinstance(node, ast.Compare) and len(node.ops) > 1 for node in ast.walk(tree))
+                )
+                for function in (
+                    node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.decorator_list
+                ):
+                    self.assertFalse(
+                        any(isinstance(node, (ast.List, ast.ListComp, ast.GeneratorExp)) for node in ast.walk(function))
+                    )
+
+    def test_matrix_power_uses_binary_exponentiation_and_runner_scratch(self) -> None:
+        source = triton_solution_for("integer_matrix_power")
+        assert source is not None
+        self.assertIn('buffers.scratch_like("matrix")', source)
+        self.assertIn("while power > 0:", source)
+        self.assertIn("power //= 2", source)
+        self.assertIn("matmul_kernel", source)
+        self.assertNotIn('range(params["exponent"])', source)
+        self.assertNotIn("KF_TEACHING_REFERENCE", source)
+
+
+if __name__ == "__main__":
+    unittest.main()

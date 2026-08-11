@@ -7,7 +7,60 @@ includes the module Modal imports when a GPU container starts.
 
 from __future__ import annotations
 
+import hashlib
 import time
+
+
+def _runner_sha256() -> str:
+    """Fingerprint the deployed judge sources used by this container."""
+
+    from pathlib import Path
+    import gpu_judge
+
+    root = Path(gpu_judge.__file__).resolve().parent
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*.py")):
+        digest.update(str(path.relative_to(root)).encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _toolchain(runtime_id: str) -> str:
+    """Return the compiler/framework version relevant to one native run."""
+
+    try:
+        if runtime_id == "cuda":
+            import subprocess
+
+            output = subprocess.check_output(
+                ["nvcc", "--version"], text=True, timeout=5
+            ).strip().splitlines()
+            return output[-1] if output else "nvcc unknown"
+        if runtime_id in {"pytorch", "triton", "cute"}:
+            import importlib.metadata
+
+            package = {
+                "pytorch": "torch",
+                "triton": "triton",
+                "cute": "nvidia-cutlass-dsl",
+            }[runtime_id]
+            return f"{package} {importlib.metadata.version(package)}"
+        if runtime_id == "jax":
+            import jax
+
+            return f"jax {jax.__version__}"
+        if runtime_id == "mojo":
+            import subprocess
+
+            output = subprocess.check_output(
+                ["mojo", "--version"], text=True, timeout=5
+            ).strip()
+            return output or "mojo unknown"
+    except Exception:
+        pass
+    return f"{runtime_id} toolchain unknown"
 
 
 def _cloud_metadata(runtime_id: str, started: float) -> dict:
@@ -34,6 +87,8 @@ def _cloud_metadata(runtime_id: str, started: float) -> dict:
         "device": device,
         "compute_capability": compute_capability,
         "runtime_id": runtime_id,
+        "runner_sha256": _runner_sha256(),
+        "toolchain": _toolchain(runtime_id),
         "worker_time_ms": (time.perf_counter() - started) * 1000,
         "resource_request": {"gpu": requested_gpu, "cpu_cores": 2.0, "memory_gib": 4.0},
     }
@@ -50,8 +105,16 @@ def run_cuda_verification(
 
     started = time.perf_counter()
     result = execute_native_cuda(task_id, source, sanitizer_mode=sanitizer_mode)
+    result["runtime_id"] = "cuda"
+    execution = result.setdefault("execution", {})
+    execution.update(
+        mode="nvidia_cloud",
+        authority="modal_native",
+        authoritative=True,
+    )
     cloud = result.setdefault("cloud", {})
-    cloud["worker_time_ms"] = (time.perf_counter() - started) * 1000
+    cuda_metadata = _cloud_metadata("cuda", started)
+    cloud.update(cuda_metadata, provider="modal", runtime_id="cuda")
     cloud["resource_request"] = {"gpu": "T4", "cpu_cores": 2.0, "memory_gib": 2.0}
     return result
 
@@ -95,7 +158,7 @@ def run_framework_verification(
         elif runtime_id == "cute":
             from gpu_judge.runtimes.cute_native import execute_native_cute
 
-            result = execute_native_cute(source, cases)
+            result = execute_native_cute(source, cases, task_id=task_id)
         elif runtime_id == "mojo":
             from gpu_judge.runtimes.mojo_native import execute_native_mojo
 
@@ -122,8 +185,11 @@ def run_framework_verification(
             "tests": [],
         }
     result["cloud"] = _cloud_metadata(runtime_id, started)
+    result["runtime_id"] = runtime_id
     result["execution"] = {
         "mode": "nvidia_cloud",
+        "authority": "modal_native",
+        "authoritative": True,
         "checker": f"Native {runtime_id} on Modal",
         "performance_valid": False,
         "disclosure": "Executed by the real framework/compiler on an isolated NVIDIA GPU container.",

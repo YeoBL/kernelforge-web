@@ -10,6 +10,7 @@ with an NVIDIA GPU (the bundled Modal worker does that).
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -22,8 +23,8 @@ from gpu_judge.runtimes.cuda_emulator import (
     CudaSubsetError,
     _SOLVE_START,
     _cpp_number,
+    _extract_solve,
     _parse_outputs,
-    parse_cuda_program,
 )
 from gpu_judge.runtimes.failure_summary import _smallest_failure_case
 from gpu_judge.cloud_limits import (
@@ -76,13 +77,17 @@ _LINEAR_N_OPERATIONS = {
     "geglu_gate", "tanh", "threshold",
 }
 _QUADRATIC_N_OPERATIONS = {
-    "compact", "digit_adder", "exclusive_scan", "fft1d", "inclusive_scan",
-    "segmented_scan", "sort", "top_p",
+    "digit_adder", "segmented_scan", "top_p",
 }
 
 _BENCHMARK_PARAMETER_OVERRIDES: dict[str, dict[str, int]] = {
     **{operation: {"n": ELEMENTWISE_BENCHMARK_N} for operation in _LINEAR_N_OPERATIONS},
     **{operation: {"n": 2_048} for operation in _QUADRATIC_N_OPERATIONS},
+    "inclusive_scan": {"n": ELEMENTWISE_BENCHMARK_N},
+    "exclusive_scan": {"n": ELEMENTWISE_BENCHMARK_N},
+    "compact": {"n": ELEMENTWISE_BENCHMARK_N},
+    "fft1d": {"n": 65_536},
+    "sort": {"n": 32_768},
     "copy": {"n": VECTOR_COPY_BENCHMARK_N},
     "interleave": {"n": ELEMENTWISE_BENCHMARK_N},
     "grayscale": {"pixels": ELEMENTWISE_BENCHMARK_N},
@@ -112,9 +117,9 @@ _BENCHMARK_PARAMETER_OVERRIDES: dict[str, dict[str, int]] = {
     "batched_matmul": {"batch": 4, "m": 128, "k": 128, "n": 128},
     "int8_matmul": {"m": 128, "k": 128, "n": 128},
     "logistic": {"rows": 4_096, "cols": 256},
-    "matrix_power": {"n": 16, "exponent": 4},
+    "matrix_power": {"n": 256, "exponent": 16},
     "max_window_sum": {"n": 2_048, "width": 512},
-    "topk": {"n": 1_024, "k": 32},
+    "topk": {"n": 32_768, "k": 256},
     "nearest_neighbor": {"references_count": 512, "queries_count": 4_096, "dim": 3},
     "batchnorm": {"rows": 4_096, "cols": 256},
     "count2d": {"depth": 1, "rows": 512, "cols": 512},
@@ -147,8 +152,8 @@ _BENCHMARK_PARAMETER_OVERRIDES: dict[str, dict[str, int]] = {
     "mha": {"heads": 4, "queries": 64, "keys": 64, "dim": 32},
     "boids": {"n": 2_048},
     "mhca": {"heads": 4, "queries": 64, "keys": 128, "dim": 32},
-    "radix_sort": {"n": 512},
-    "bfs_grid": {"rows": 32, "cols": 32, "source": 0},
+    "radix_sort": {"n": ELEMENTWISE_BENCHMARK_N},
+    "bfs_grid": {"rows": 128, "cols": 128, "source": 0},
     "linear_attention": {"seq": 128, "dim": 32, "value_dim": 32},
     "apsp": {"n": 128},
     "gpt2_block": {"rows": 32, "dim": 32},
@@ -160,18 +165,47 @@ _SANITIZER_TOOLS = {
 }
 
 
+def _native_execution_environment() -> dict[str, str]:
+    """Return an asynchronous CUDA environment for timed execution.
+
+    CUDA events already order and synchronize every measured solve. Inheriting
+    ``CUDA_LAUNCH_BLOCKING=1`` would additionally serialize host launches and
+    invalidate measurements of submissions that overlap independent streams.
+    """
+
+    environment = dict(os.environ)
+    environment.pop("CUDA_LAUNCH_BLOCKING", None)
+    return environment
+
+
 def _validate_native_source(source: str) -> list[CudaParameter]:
-    """Apply the teaching-subset contract while retaining real CUDA syntax."""
+    """Validate the public entry point while allowing native orchestration.
+
+    The CPU compatibility emulator intentionally accepts one kernel launch,
+    but the real NVIDIA runner must not impose that artificial restriction.
+    Native submissions may define helper kernels, launch them repeatedly from
+    ``solve``, and manage private device scratch storage.  The short-lived
+    Modal container, compiler/run timeouts, and sanitizer remain the security
+    boundary for this path.
+    """
     if len(source.encode("utf-8")) > MAX_SOURCE_BYTES:
         raise CudaSubsetError(f"CUDA source is limited to {MAX_SOURCE_BYTES // 1000} KB")
     if _SOLVE_START.search(source) is None:
         raise CudaSubsetError(
             "NVIDIA verification requires the editable `extern \"C\" void solve(...)` launcher"
         )
-    # The local parser validates function count, signatures, launch shape, and
-    # unsafe host APIs.  Its transformed source is intentionally discarded:
-    # NVCC receives the learner's original CUDA.
-    return parse_cuda_program(source).parameters
+    if re.search(r"^\s*#", source, re.MULTILINE):
+        raise CudaSubsetError("preprocessor directives are not accepted; CUDA helpers are built in")
+    for token in ("system", "popen", "fopen", "fork", "execve"):
+        if re.search(rf"\b{token}\b", source):
+            raise CudaSubsetError(f"'{token}' is unavailable in NVIDIA submissions")
+    if not re.search(r"\b__global__\s+void\s+[A-Za-z_]\w*\s*\(", source):
+        raise CudaSubsetError("define at least one `__global__ void` kernel")
+
+    parameters, solve_source, _ = _extract_solve(source)
+    if "<<<" not in solve_source or ">>>" not in solve_source:
+        raise CudaSubsetError("solve must launch at least one CUDA kernel")
+    return parameters
 
 
 def _native_case_function(index: int, case: dict[str, Any], parameters: list[CudaParameter]) -> str:
@@ -324,6 +358,9 @@ def _dedicated_benchmark_function(
     resets: list[str] = []
     arguments: list[str] = []
     cleanup: list[str] = []
+    fingerprint_declarations: list[str] = []
+    warm_fingerprints: list[str] = []
+    attempt_fingerprints: list[str] = []
 
     for parameter in parameters:
         name = parameter.name
@@ -339,6 +376,21 @@ def _dedicated_benchmark_function(
                 resets.append(
                     f"KF_CUDA(cudaMemset(d_{name}, 0, "
                     f"kf_benchmark_buffer_elements * sizeof({parameter.value_type})));"
+                )
+                fingerprint_declarations.append(
+                    f"unsigned long long kf_expected_{name}[2]{{0, 0}};"
+                )
+                warm_fingerprints.append(
+                    f"kernelforge_fingerprint(d_{name}, kf_benchmark_buffer_elements, "
+                    f"kf_expected_{name});"
+                )
+                attempt_fingerprints.append(
+                    f'''unsigned long long kf_actual_{name}[2]{{0, 0}};
+        kernelforge_fingerprint(d_{name}, kf_benchmark_buffer_elements, kf_actual_{name});
+        if (kf_actual_{name}[0] != kf_expected_{name}[0] ||
+            kf_actual_{name}[1] != kf_expected_{name}[1]) {{
+            throw std::runtime_error("benchmark output fingerprint changed for {name}");
+        }}'''
                 )
             elif name == "row_ptr":
                 rows = int(benchmark_params.get("rows", 0))
@@ -379,12 +431,61 @@ __global__ void kernelforge_fill_row_ptr(int* data, int rows) {{
     if (row <= rows) data[row] = row * 4;
 }}
 
+template <typename T>
+__global__ void kernelforge_fingerprint_buffer(
+    const T* data, std::size_t count, unsigned long long* signature
+) {{
+    const std::size_t index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= count) return;
+    unsigned long long bits = 0;
+    const unsigned char* bytes = reinterpret_cast<const unsigned char*>(&data[index]);
+    for (std::size_t byte = 0; byte < sizeof(T); ++byte) {{
+        bits |= static_cast<unsigned long long>(bytes[byte]) << (byte * 8);
+    }}
+    // These reductions are order-independent. Two differently mixed values
+    // make accidental collisions vanishingly unlikely, and all checksum work
+    // remains outside the timed event interval.
+    unsigned long long mixed = bits + 0x9e3779b97f4a7c15ULL * (index + 1);
+    mixed ^= mixed >> 30;
+    mixed *= 0xbf58476d1ce4e5b9ULL;
+    mixed ^= mixed >> 27;
+    mixed *= 0x94d049bb133111ebULL;
+    mixed ^= mixed >> 31;
+    atomicAdd(signature, mixed);
+    atomicXor(signature + 1, mixed ^ (index * 0xd6e8feb86659fd93ULL));
+}}
+
+template <typename T>
+void kernelforge_fingerprint(
+    const T* data, std::size_t count, unsigned long long signature[2]
+) {{
+    unsigned long long* device_signature = nullptr;
+    KF_CUDA(cudaMalloc(reinterpret_cast<void**>(&device_signature),
+        2 * sizeof(unsigned long long)));
+    KF_CUDA(cudaMemset(device_signature, 0, 2 * sizeof(unsigned long long)));
+    kernelforge_fingerprint_buffer<<<(count + 255) / 256, 256>>>(
+        data, count, device_signature
+    );
+    KF_CUDA(cudaGetLastError());
+    KF_CUDA(cudaMemcpy(signature, device_signature,
+        2 * sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+    KF_CUDA(cudaFree(device_signature));
+}}
+
 void run_kernelforge_benchmark() {{
     {' '.join(declarations)}
+    {' '.join(fingerprint_declarations)}
     {' '.join(allocations)}
     {' '.join(initializations)}
     KF_CUDA(cudaGetLastError());
     KF_CUDA(cudaDeviceSynchronize());
+    // Warm the submitted solve path itself. This keeps lazy scratch-buffer
+    // allocation and first-launch setup out of all five reported attempts.
+    {' '.join(resets)}
+    ::solve({', '.join(arguments)});
+    KF_CUDA(cudaGetLastError());
+    KF_CUDA(cudaDeviceSynchronize());
+    {' '.join(warm_fingerprints)}
     cudaEvent_t started = nullptr;
     cudaEvent_t finished = nullptr;
     KF_CUDA(cudaEventCreate(&started));
@@ -398,6 +499,7 @@ void run_kernelforge_benchmark() {{
         KF_CUDA(cudaEventSynchronize(finished));
         float elapsed_ms = 0.0f;
         KF_CUDA(cudaEventElapsedTime(&elapsed_ms, started, finished));
+        {' '.join(attempt_fingerprints)}
         std::cout << "KFBENCH\\t" << attempt << "\\t" << elapsed_ms << '\\n';
     }}
     KF_CUDA(cudaEventDestroy(started));
@@ -595,6 +697,7 @@ def build_native_translation_unit(
     calls = "\n        ".join(f"run_case_{index}();" for index in range(len(cases)))
     benchmark_function, benchmark_call = _native_benchmark_function(task_id, cases, parameters)
     return f'''#include <cuda_runtime.h>
+#include <math_constants.h>
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
@@ -780,7 +883,7 @@ def execute_native_cuda(
                 text=True,
                 timeout=run_timeout,
                 check=False,
-                env={**os.environ, "CUDA_LAUNCH_BLOCKING": "1"},
+                env=_native_execution_environment(),
             )
         except subprocess.TimeoutExpired:
             return {"success": False, "error": "NVIDIA execution timed out.", "passed": 0, "total": len(cases), "tests": []}
@@ -830,6 +933,8 @@ def execute_native_cuda(
         if benchmark_timings:
             performance_passed = reported_gpu_ms <= performance.time_limit_ms
             benchmark = {
+                "authority": "modal_native",
+                "timing_source": "cuda_event",
                 "workload": _benchmark_workload(task_id, cases),
                 "attempts": BENCHMARK_ATTEMPTS,
                 "timings_ms": benchmark_timings,
@@ -842,6 +947,9 @@ def execute_native_cuda(
                 "basis": (
                     f"Slowest of {BENCHMARK_ATTEMPTS} warmed-up attempts on "
                     f"{_benchmark_workload(task_id, cases)}"
+                ),
+                "output_validation": (
+                    "Every measured attempt matched the warmed-up output fingerprint."
                 ),
             }
         sanitizer_reports: list[dict[str, Any]] = []
@@ -881,6 +989,8 @@ def execute_native_cuda(
             "runtime_id": "cuda",
             "execution": {
                 "mode": "nvidia_cloud",
+                "authority": "modal_native",
+                "authoritative": True,
                 "checker": f"Modal NVIDIA · {metadata.get('device', 'CUDA GPU')}",
                 "performance_valid": True,
                 "disclosure": (
@@ -891,6 +1001,7 @@ def execute_native_cuda(
             },
             "cloud": {
                 "provider": "modal",
+                "runtime_id": "cuda",
                 "device": metadata.get("device", "NVIDIA GPU"),
                 "compute_capability": metadata.get("compute_capability", "unknown"),
                 "sanitizer_mode": sanitizer_mode,

@@ -11,6 +11,11 @@ import uuid
 import httpx
 
 from api.modal_costs import estimate_submission_cost
+from api.native_results import (
+    GPU_RUNTIME_IDS,
+    native_acceptance_error,
+    native_attestation_error,
+)
 from gpu_judge.engine import _SPECS_BY_ID
 from gpu_judge.performance import performance_spec
 from torch_judge.topics import pytorch_topic
@@ -189,6 +194,18 @@ def _summary(row: dict[str, Any]) -> dict[str, Any]:
     track = "pytorch" if runtime_id == "torch" else "gpu"
     is_cuda = runtime_id == "cuda"
     configured_limit = performance_spec(spec.operation).time_limit_ms if spec and is_cuda else None
+    stored_verdict = row["verdict"]
+    native_authority_error = None
+    if runtime_id in GPU_RUNTIME_IDS:
+        native_authority_error = native_attestation_error(
+            result, expected_runtime_id=runtime_id
+        )
+    native_error = None
+    if stored_verdict == "accepted" and runtime_id in GPU_RUNTIME_IDS:
+        native_error = native_acceptance_error(
+            result, expected_runtime_id=runtime_id
+        )
+    reported_verdict = "system_error" if native_error else stored_verdict
     summary = {
         "id": row["id"],
         "user_id": row.get("user_id"),
@@ -201,7 +218,11 @@ def _summary(row: dict[str, Any]) -> dict[str, Any]:
         "topic": pytorch_topic(row["task_id"]) if track == "pytorch" else (spec.category if spec else "General"),
         "sanitizer_mode": row.get("sanitizer_mode", "basic"),
         "status": row["status"],
-        "verdict": row["verdict"],
+        "verdict": reported_verdict,
+        "native_authoritative": (
+            runtime_id in GPU_RUNTIME_IDS
+            and native_authority_error is None
+        ),
         "submitted_at": row["submitted_at"],
         "started_at": row.get("started_at"),
         "completed_at": row.get("completed_at"),
@@ -214,7 +235,11 @@ def _summary(row: dict[str, Any]) -> dict[str, Any]:
         "gpu_time_basis": benchmark.get("basis"),
         "time_limit_ms": benchmark.get("time_limit_ms", configured_limit) if is_cuda else None,
         "device": (result.get("cloud") or {}).get("device") if result else None,
-        "error": row.get("error") or (result.get("error") if result else None),
+        "error": (
+            f"Stored acceptance is not an authoritative native result: {native_error}"
+            if native_error
+            else row.get("error") or (result.get("error") if result else None)
+        ),
     }
     summary["cost_estimate"] = estimate_submission_cost(
         result, row.get("submitted_at"), row.get("completed_at")

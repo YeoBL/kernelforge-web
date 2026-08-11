@@ -113,8 +113,17 @@ if (GY < rows && GX < cols) {
 }
 """,
     "transpose": """
+// Padding the shared tile by one column avoids bank conflicts during the
+// transposed read while keeping both global-memory directions coalesced.
+__shared__ int tile[272];
 if (GY < rows && GX < cols) {
-    out[GX * rows + GY] = x[GY * cols + GX];
+    tile[threadIdx.y * 17 + threadIdx.x] = x[GY * cols + GX];
+}
+__syncthreads();
+const int output_row = int(blockIdx.x * blockDim.x + threadIdx.y);
+const int output_col = int(blockIdx.y * blockDim.y + threadIdx.x);
+if (output_row < cols && output_col < rows) {
+    out[output_row * rows + output_col] = tile[threadIdx.x * 17 + threadIdx.y];
 }
 """,
     "matvec": """
@@ -147,19 +156,40 @@ if (GY < m && GX < n) {
 }
 """,
     "reduce_sum": """
-if (GX < n) {
-    atomicAdd(out, x[GX]);
+// Reduce locally so each block performs only one global atomic update.
+__shared__ float partial[1024];
+const int local = int(threadIdx.x);
+partial[local] = GX < n ? x[GX] : 0.0f;
+__syncthreads();
+for (int stride = int(blockDim.x) / 2; stride > 0; stride >>= 1) {
+    if (local < stride) partial[local] += partial[local + stride];
+    __syncthreads();
 }
+if (local == 0) atomicAdd(out, partial[0]);
 """,
     "reduce_max": """
-if (GX < n) {
-    atomicMax(out, x[GX]);
+// Reduce locally so each block performs only one global atomic update.
+__shared__ float partial[1024];
+const int local = int(threadIdx.x);
+partial[local] = GX < n ? x[GX] : -CUDART_INF_F;
+__syncthreads();
+for (int stride = int(blockDim.x) / 2; stride > 0; stride >>= 1) {
+    if (local < stride) partial[local] = max(partial[local], partial[local + stride]);
+    __syncthreads();
 }
+if (local == 0) atomicMax(out, partial[0]);
 """,
     "dot": """
-if (GX < n) {
-    atomicAdd(out, a[GX] * b[GX]);
+// Multiply in registers, reduce in shared memory, then update once per block.
+__shared__ float partial[1024];
+const int local = int(threadIdx.x);
+partial[local] = GX < n ? a[GX] * b[GX] : 0.0f;
+__syncthreads();
+for (int stride = int(blockDim.x) / 2; stride > 0; stride >>= 1) {
+    if (local < stride) partial[local] += partial[local + stride];
+    __syncthreads();
 }
+if (local == 0) atomicAdd(out, partial[0]);
 """,
     "histogram": """
 if (GX < n) {
@@ -167,9 +197,16 @@ if (GX < n) {
 }
 """,
     "count": """
-if (GX < n && x[GX] == target) {
-    atomicAdd(out, 1);
+// Count matches within the block before touching the shared global counter.
+__shared__ int partial[1024];
+const int local = int(threadIdx.x);
+partial[local] = GX < n && x[GX] == target ? 1 : 0;
+__syncthreads();
+for (int stride = int(blockDim.x) / 2; stride > 0; stride >>= 1) {
+    if (local < stride) partial[local] += partial[local + stride];
+    __syncthreads();
 }
+if (local == 0) atomicAdd(out, partial[0]);
 """,
     "inclusive_scan": """
 if (GX < n) {
@@ -290,7 +327,7 @@ if (GY < tokens_count && GX < dim) {
 """,
     "attention": """
 if (GY < seq && GX < value_dim) {
-    float highest = -1.0e30f;
+    float highest = -CUDART_INF_F;
     for (int key = 0; key < seq; ++key) {
         float score = 0.0f;
         for (int feature = 0; feature < dim; ++feature) score += q[GY * dim + feature] * k[key * dim + feature];
@@ -323,11 +360,24 @@ if (GX < n) {
 }
 """,
     "affine_projection": """
-if (GY < batch && GX < outputs) {
-    float total = bias[GX];
-    for (int feature = 0; feature < inputs; ++feature) {
-        total += x[GY * inputs + feature] * weight[GX * inputs + feature];
+// Threads producing different outputs for the same batch row reuse one
+// shared input tile instead of rereading it from global memory.
+__shared__ float input_tile[256];
+float total = GX < outputs ? bias[GX] : 0.0f;
+for (int tile_start = 0; tile_start < inputs; tile_start += 16) {
+    const int feature = tile_start + int(threadIdx.x);
+    input_tile[threadIdx.y * 16 + threadIdx.x] =
+        GY < batch && feature < inputs ? x[GY * inputs + feature] : 0.0f;
+    __syncthreads();
+    if (GY < batch && GX < outputs) {
+        for (int inner = 0; inner < 16 && tile_start + inner < inputs; ++inner) {
+            total += input_tile[threadIdx.y * 16 + inner]
+                * weight[GX * inputs + tile_start + inner];
+        }
     }
+    __syncthreads();
+}
+if (GY < batch && GX < outputs) {
     out[GY * outputs + GX] = total;
 }
 """,
@@ -400,10 +450,21 @@ if (GX < rows) {
 }
 """,
     "mse": """
+// Reduce squared errors within each block and divide once at the block edge.
+__shared__ float partial[1024];
+const int local = int(threadIdx.x);
+float squared_error = 0.0f;
 if (GX < n) {
     const float error = prediction[GX] - target[GX];
-    atomicAdd(out, error * error / n);
+    squared_error = error * error;
 }
+partial[local] = squared_error;
+__syncthreads();
+for (int stride = int(blockDim.x) / 2; stride > 0; stride >>= 1) {
+    if (local < stride) partial[local] += partial[local + stride];
+    __syncthreads();
+}
+if (local == 0) atomicAdd(out, partial[0] / n);
 """,
     "gaussian_blur2d": """
 if (GY < rows && GX < cols) {
@@ -471,9 +532,16 @@ if (GX < rows) {
 }
 """,
     "monte_carlo_integral": """
-if (GX < n) {
-    atomicAdd(out, values[GX] * (high - low) / n);
+// Reduce samples per block, then apply the interval scale once.
+__shared__ float partial[1024];
+const int local = int(threadIdx.x);
+partial[local] = GX < n ? values[GX] : 0.0f;
+__syncthreads();
+for (int stride = int(blockDim.x) / 2; stride > 0; stride >>= 1) {
+    if (local < stride) partial[local] += partial[local + stride];
+    __syncthreads();
 }
+if (local == 0) atomicAdd(out, partial[0] * (high - low) / n);
 """,
     "matrix_power": """
 if (GY < n && GX < n) {
@@ -581,7 +649,7 @@ if (GX + width <= n) {
 """,
     "alibi_attention": """
 if (GY < seq && GX < dim) {
-    float highest = -1.0e30f;
+    float highest = -CUDART_INF_F;
     for (int key = 0; key <= GY; ++key) {
         float score = 0.0f;
         for (int feature = 0; feature < dim; ++feature) score += q[GY * dim + feature] * k[key * dim + feature];
@@ -607,9 +675,17 @@ if (GZ < batch && GY < m && GX < n) {
 }
 """,
     "fp16_dot": """
-if (GX < n) {
-    atomicAdd(out, a[GX] * b[GX]);
+// Inputs are represented as floats by the teaching contract; accumulate each
+// block in shared memory and perform one global atomic update.
+__shared__ float partial[1024];
+const int local = int(threadIdx.x);
+partial[local] = GX < n ? a[GX] * b[GX] : 0.0f;
+__syncthreads();
+for (int stride = int(blockDim.x) / 2; stride > 0; stride >>= 1) {
+    if (local < stride) partial[local] += partial[local + stride];
+    __syncthreads();
 }
+if (local == 0) atomicAdd(out, partial[0]);
 """,
     "top_p": """
 if (GX < n) {
@@ -641,7 +717,7 @@ if (GX < n) {
     "moe_topk": """
 if (GX < tokens) {
     const int start = GX * experts;
-    float highest = -1.0e30f;
+    float highest = -CUDART_INF_F;
     for (int expert = 0; expert < experts; ++expert) highest = max(highest, scores[start + expert]);
     float normalizer = 0.0f;
     for (int expert = 0; expert < experts; ++expert) {
@@ -670,14 +746,23 @@ if (GX < n) {
 """,
     "parallel_merge": """
 if (GX < m + n) {
-    int left = 0;
-    int right = 0;
-    int value = 0;
-    for (int rank = 0; rank <= GX; ++rank) {
-        if (right >= n || (left < m && a[left] <= b[right])) value = a[left++];
-        else value = b[right++];
+    // Locate this output's merge-path partition by binary search.
+    const int diagonal = GX;
+    int low = max(0, diagonal - n);
+    int high = min(diagonal, m);
+    while (low <= high) {
+        const int left = (low + high) / 2;
+        const int right = diagonal - left;
+        if (left > 0 && right < n && a[left - 1] > b[right]) {
+            high = left - 1;
+        } else if (right > 0 && left < m && b[right - 1] >= a[left]) {
+            low = left + 1;
+        } else {
+            out[diagonal] = left < m && (right >= n || a[left] <= b[right])
+                ? a[left] : b[right];
+            break;
+        }
     }
-    out[GX] = value;
 }
 """,
     "spmm": """
@@ -722,7 +807,7 @@ if (GY < rows && GX < cols) {
     "gqa": """
 if (GZ < heads && GY < seq && GX < dim) {
     const int kv_head = GZ / group;
-    float highest = -1.0e30f;
+    float highest = -CUDART_INF_F;
     for (int key = 0; key < seq; ++key) {
         float score = 0.0f;
         for (int feature = 0; feature < dim; ++feature) {
@@ -825,7 +910,7 @@ if (GZ < batch && GY < length && GX < channels) {
 """,
     "decaying_attention": """
 if (GY < seq && GX < dim) {
-    float highest = -1.0e30f;
+    float highest = -CUDART_INF_F;
     for (int key = 0; key <= GY; ++key) {
         float score = 0.0f;
         for (int feature = 0; feature < dim; ++feature) score += q[GY * dim + feature] * k[key * dim + feature];
@@ -856,7 +941,7 @@ if (GX < batch) {
 """,
     "int8_kv_attention": """
 if (GX < dim) {
-    float highest = -1.0e30f;
+    float highest = -CUDART_INF_F;
     for (int key = 0; key < seq; ++key) {
         float score = 0.0f;
         for (int feature = 0; feature < dim; ++feature) score += query[feature] * keys[key * dim + feature] * key_scale;
@@ -916,7 +1001,9 @@ if (GX < n) {
     "dpo": """
 if (GX < n) {
     const float margin = (chosen[GX] - rejected[GX]) - (ref_chosen[GX] - ref_rejected[GX]);
-    out[GX] = log1p(exp(-beta * margin));
+    // Stable softplus avoids overflow for large negative preference margins.
+    const float z = -beta * margin;
+    out[GX] = max(z, 0.0f) + log1p(exp(-abs(z)));
 }
 """,
     "grpo": """
@@ -964,17 +1051,19 @@ if (GY < keys && GX < dim) {
 if (GY < seq && GX < dim) {
     const int sink_end = min(sink_count, seq);
     const int window_start = max(0, GY - window + 1);
-    float highest = -1.0e30f;
-    for (int key = 0; key <= GY; ++key) {
-        if (key >= sink_end && key < window_start) continue;
+    const int last_key = max(GY, sink_end - 1);
+    float highest = -CUDART_INF_F;
+    // The allowed set is the union of every sink and the local causal window.
+    for (int key = 0; key <= last_key; ++key) {
+        if (key >= sink_end && (key < window_start || key > GY)) continue;
         float score = 0.0f;
         for (int feature = 0; feature < dim; ++feature) score += q[GY * dim + feature] * k[key * dim + feature];
         highest = max(highest, score / sqrt(static_cast<float>(dim)));
     }
     float normalizer = 0.0f;
     float result = 0.0f;
-    for (int key = 0; key <= GY; ++key) {
-        if (key >= sink_end && key < window_start) continue;
+    for (int key = 0; key <= last_key; ++key) {
+        if (key >= sink_end && (key < window_start || key > GY)) continue;
         float score = 0.0f;
         for (int feature = 0; feature < dim; ++feature) score += q[GY * dim + feature] * k[key * dim + feature];
         const float weight = exp(score / sqrt(static_cast<float>(dim)) - highest);
@@ -1002,7 +1091,7 @@ if (GX < n) {
 if (GY < seq && GX < value_dim) {
     const int first_key = 0;
     const int last_key = GY;
-    float highest = -1.0e30f;
+    float highest = -CUDART_INF_F;
     for (int key = first_key; key <= last_key; ++key) {
         float score = 0.0f;
         for (int feature = 0; feature < dim; ++feature) score += q[GY * dim + feature] * k[key * dim + feature];
@@ -1024,7 +1113,7 @@ if (GY < seq && GX < value_dim) {
 if (GY < seq && GX < value_dim) {
     const int first_key = max(0, GY - window);
     const int last_key = min(seq - 1, GY + window);
-    float highest = -1.0e30f;
+    float highest = -CUDART_INF_F;
     for (int key = first_key; key <= last_key; ++key) {
         float score = 0.0f;
         for (int feature = 0; feature < dim; ++feature) score += q[GY * dim + feature] * k[key * dim + feature];
@@ -1061,20 +1150,40 @@ if (GX < points_count) {
 }
 """,
     "nbody": """
+// Every block cooperatively stages a tile of body positions so each global
+// position load is reused by all bodies owned by the block.
+__shared__ float position_tile[2048];
+float position_x = 0.0f;
+float position_y = 0.0f;
+float acceleration_x = 0.0f;
+float acceleration_y = 0.0f;
 if (GX < bodies) {
-    const float position_x = positions[2 * GX];
-    const float position_y = positions[2 * GX + 1];
-    float acceleration_x = 0.0f;
-    float acceleration_y = 0.0f;
-    for (int other = 0; other < bodies; ++other) {
-        if (other == GX) continue;
-        const float dx = positions[2 * other] - position_x;
-        const float dy = positions[2 * other + 1] - position_y;
-        const float inverse_distance = 1.0f / sqrt(dx * dx + dy * dy + softening * softening);
-        const float inverse_cube = inverse_distance * inverse_distance * inverse_distance;
-        acceleration_x += dx * inverse_cube;
-        acceleration_y += dy * inverse_cube;
+    position_x = positions[2 * GX];
+    position_y = positions[2 * GX + 1];
+}
+for (int tile_start = 0; tile_start < bodies; tile_start += int(blockDim.x)) {
+    const int staged_body = tile_start + int(threadIdx.x);
+    if (staged_body < bodies) {
+        position_tile[2 * threadIdx.x] = positions[2 * staged_body];
+        position_tile[2 * threadIdx.x + 1] = positions[2 * staged_body + 1];
     }
+    __syncthreads();
+    if (GX < bodies) {
+        const int tile_count = min(int(blockDim.x), bodies - tile_start);
+        for (int local_body = 0; local_body < tile_count; ++local_body) {
+            const int other = tile_start + local_body;
+            if (other == GX) continue;
+            const float dx = position_tile[2 * local_body] - position_x;
+            const float dy = position_tile[2 * local_body + 1] - position_y;
+            const float inverse_distance = 1.0f / sqrt(dx * dx + dy * dy + softening * softening);
+            const float inverse_cube = inverse_distance * inverse_distance * inverse_distance;
+            acceleration_x += dx * inverse_cube;
+            acceleration_y += dy * inverse_cube;
+        }
+    }
+    __syncthreads();
+}
+if (GX < bodies) {
     out[2 * GX] = acceleration_x;
     out[2 * GX + 1] = acceleration_y;
 }
@@ -1089,7 +1198,7 @@ if (GX < edges_count) {
 """,
     "mha": """
 if (GZ < heads && GY < queries && GX < dim) {
-    float highest = -1.0e30f;
+    float highest = -CUDART_INF_F;
     for (int key = 0; key < keys; ++key) {
         float score = 0.0f;
         for (int feature = 0; feature < dim; ++feature) score += q[(GZ * queries + GY) * dim + feature] * k[(GZ * keys + key) * dim + feature];
@@ -1109,7 +1218,7 @@ if (GZ < heads && GY < queries && GX < dim) {
 """,
     "mhca": """
 if (GZ < heads && GY < queries && GX < dim) {
-    float highest = -1.0e30f;
+    float highest = -CUDART_INF_F;
     for (int key = 0; key < keys; ++key) {
         float score = 0.0f;
         for (int feature = 0; feature < dim; ++feature) score += q[(GZ * queries + GY) * dim + feature] * k[(GZ * keys + key) * dim + feature];
@@ -1284,6 +1393,1803 @@ if (GX < rows) {
 }
 
 
+NATIVE_ORCHESTRATED_OPERATIONS = frozenset(
+    {
+        "apsp",
+        "dft2d",
+        "gpt2_block",
+        "inclusive_scan",
+        "linear_attention",
+        "llama_block",
+        "matrix_power",
+        "monte_carlo_integral",
+        "exclusive_scan",
+        "fft1d",
+        "bfs_grid",
+        "compact",
+        "ols",
+        "sort",
+        "topk",
+        "radix_sort",
+    }
+)
+# Backward-compatible name retained for callers written before native solve
+# orchestration also covered repeated launches of a single helper kernel.
+NATIVE_MULTI_KERNEL_OPERATIONS = NATIVE_ORCHESTRATED_OPERATIONS
+
+
+def _program_header(complexity: str, time_limit_ms: float, summary: str) -> str:
+    return f'''// Expected total work: {complexity}
+// Native limit: {time_limit_ms:g} ms; five warmed-up attempts, maximum reported.
+// {summary}
+'''
+
+
+def _reduction_program(
+    declarations: list[str], complexity: str, time_limit_ms: float, operation: str
+) -> str:
+    """Build a grid-stride, block-reduced scalar kernel."""
+    signature = ", ".join(declarations)
+    if operation == "reduce_max":
+        value_type = "float"
+        identity = "-CUDART_INF_F"
+        contribution = "x[index]"
+        combine = "max(partial[local], partial[local + stride])"
+        publish = "atomicMax(out, partial[0]);"
+    elif operation == "count":
+        value_type = "int"
+        identity = "0"
+        contribution = "x[index] == target ? 1 : 0"
+        combine = "partial[local] + partial[local + stride]"
+        publish = "atomicAdd(out, partial[0]);"
+    elif operation == "monte_carlo":
+        value_type = "int"
+        identity = "0"
+        contribution = (
+            "points[2 * index] * points[2 * index] + "
+            "points[2 * index + 1] * points[2 * index + 1] <= 1.0f ? 1 : 0"
+        )
+        combine = "partial[local] + partial[local + stride]"
+        publish = "atomicAdd(out, partial[0]);"
+    elif operation == "mse":
+        value_type = "float"
+        identity = "0.0f"
+        contribution = (
+            "(prediction[index] - target[index]) * "
+            "(prediction[index] - target[index])"
+        )
+        combine = "partial[local] + partial[local + stride]"
+        publish = "atomicAdd(out, partial[0] / static_cast<float>(n));"
+    else:
+        value_type = "float"
+        identity = "0.0f"
+        contribution = "x[index]" if operation == "reduce_sum" else "a[index] * b[index]"
+        combine = "partial[local] + partial[local + stride]"
+        publish = "atomicAdd(out, partial[0]);"
+
+    return f'''{_program_header(complexity, time_limit_ms, "Grid-stride accumulation and one global update per block avoid atomic hot spots.")}
+__global__ void kernel({signature}) {{
+    __shared__ {value_type} partial[256];
+    const int local = int(threadIdx.x);
+    const int first = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const int grid_stride = int(blockDim.x * gridDim.x);
+    {value_type} aggregate = {identity};
+    for (int index = first; index < n; index += grid_stride) {{
+        const {value_type} contribution = {contribution};
+        aggregate = {combine.replace('partial[local]', 'aggregate').replace('partial[local + stride]', 'contribution')};
+    }}
+    partial[local] = aggregate;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {{
+        if (local < stride) partial[local] = {combine};
+        __syncthreads();
+    }}
+    if (local == 0) {publish}
+}}
+
+extern "C" void solve({signature}) {{
+    const int needed_blocks = (n + 255) / 256;
+    const int blocks = needed_blocks < 256 ? needed_blocks : 256;
+    const dim3 threads(256, 1, 1);
+    const dim3 grid(blocks, 1, 1);
+    kernel<<<grid, threads>>>({', '.join(item.rsplit(' ', 1)[-1].replace('*', '') for item in declarations)});
+    cudaDeviceSynchronize();
+}}
+'''
+
+
+def _histogram_program(
+    declarations: list[str], complexity: str, time_limit_ms: float
+) -> str:
+    signature = ", ".join(declarations)
+    arguments = ", ".join(item.rsplit(" ", 1)[-1].replace("*", "") for item in declarations)
+    return f'''{_program_header(complexity, time_limit_ms, "Blocks privatize common small histograms and retain a correct large-bin fallback.")}
+__global__ void kernel({signature}) {{
+    __shared__ int local_bins[1024];
+    const int local = int(threadIdx.x);
+    const bool privatized = bins <= 1024;
+    if (privatized) {{
+        for (int bin = local; bin < bins; bin += int(blockDim.x)) local_bins[bin] = 0;
+        __syncthreads();
+    }}
+
+    const int first = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const int stride = int(blockDim.x * gridDim.x);
+    for (int index = first; index < n; index += stride) {{
+        if (privatized) atomicAdd(&local_bins[x[index]], 1);
+        else atomicAdd(&out[x[index]], 1);
+    }}
+
+    if (privatized) {{
+        __syncthreads();
+        for (int bin = local; bin < bins; bin += int(blockDim.x)) {{
+            if (local_bins[bin] != 0) atomicAdd(&out[bin], local_bins[bin]);
+        }}
+    }}
+}}
+
+extern "C" void solve({signature}) {{
+    const int needed_blocks = (n + 255) / 256;
+    const int blocks = needed_blocks < 256 ? needed_blocks : 256;
+    const dim3 threads(256, 1, 1);
+    const dim3 grid(blocks, 1, 1);
+    kernel<<<grid, threads>>>({arguments});
+    cudaDeviceSynchronize();
+}}
+'''
+
+
+def _attention_program(
+    declarations: list[str], complexity: str, time_limit_ms: float, operation: str
+) -> str:
+    signature = ", ".join(declarations)
+    arguments = ", ".join(item.rsplit(" ", 1)[-1].replace("*", "") for item in declarations)
+    if operation == "causal_attention":
+        bounds = "const int first_key = 0; const int last_key = query;"
+    elif operation == "sliding_attention":
+        bounds = (
+            "const int first_key = max(0, query - window); "
+            "const int last_key = min(seq - 1, query + window);"
+        )
+    else:
+        bounds = "const int first_key = 0; const int last_key = seq - 1;"
+    return f'''{_program_header(complexity, time_limit_ms, "A cooperative output tile computes each query-key score once with online softmax.")}
+__global__ void kernel({signature}) {{
+    __shared__ float partial[256];
+    __shared__ float previous_scale;
+    __shared__ float current_weight;
+    __shared__ float running_maximum;
+    __shared__ float normalizer;
+    const int local = int(threadIdx.x);
+    const int query = int(blockIdx.y);
+    const int value_feature = int(blockIdx.x * blockDim.x + threadIdx.x);
+    {bounds}
+
+    if (local == 0) {{
+        running_maximum = -CUDART_INF_F;
+        normalizer = 0.0f;
+    }}
+    float weighted = 0.0f;
+    const float inverse_scale = rsqrt(static_cast<float>(dim));
+    __syncthreads();
+
+    for (int key = first_key; key <= last_key; ++key) {{
+        float dot = 0.0f;
+        for (int feature = local; feature < dim; feature += int(blockDim.x)) {{
+            dot += q[query * dim + feature] * k[key * dim + feature];
+        }}
+        partial[local] = dot;
+        __syncthreads();
+        for (int stride = 128; stride > 0; stride >>= 1) {{
+            if (local < stride) partial[local] += partial[local + stride];
+            __syncthreads();
+        }}
+        if (local == 0) {{
+            const float score = partial[0] * inverse_scale;
+            const float next_maximum = max(running_maximum, score);
+            previous_scale = exp(running_maximum - next_maximum);
+            current_weight = exp(score - next_maximum);
+            normalizer = normalizer * previous_scale + current_weight;
+            running_maximum = next_maximum;
+        }}
+        __syncthreads();
+        if (value_feature < value_dim) {{
+            weighted = weighted * previous_scale
+                + current_weight * v[key * value_dim + value_feature];
+        }}
+        __syncthreads();
+    }}
+    if (value_feature < value_dim) out[query * value_dim + value_feature] = weighted / normalizer;
+}}
+
+extern "C" void solve({signature}) {{
+    const dim3 threads(256, 1, 1);
+    const dim3 blocks((value_dim + 255) / 256, seq, 1);
+    kernel<<<blocks, threads>>>({arguments});
+    cudaDeviceSynchronize();
+}}
+'''
+
+
+def _spmv_program(
+    declarations: list[str], complexity: str, time_limit_ms: float
+) -> str:
+    signature = ", ".join(declarations)
+    arguments = ", ".join(item.rsplit(" ", 1)[-1].replace("*", "") for item in declarations)
+    return f'''{_program_header(complexity, time_limit_ms, "One warp cooperates on each CSR row to handle uneven row lengths.")}
+__global__ void kernel({signature}) {{
+    __shared__ float partial[128];
+    const int local = int(threadIdx.x);
+    const int lane = local & 31;
+    const int warp = local >> 5;
+    const int row = int(blockIdx.x) * 4 + warp;
+    float total = 0.0f;
+    if (row < rows) {{
+        for (int entry = row_ptr[row] + lane; entry < row_ptr[row + 1]; entry += 32) {{
+            total += values[entry] * vector[col_idx[entry]];
+        }}
+    }}
+    partial[local] = total;
+    __syncthreads();
+    if (row < rows && lane == 0) {{
+        float row_total = 0.0f;
+        for (int offset = 0; offset < 32; ++offset) row_total += partial[warp * 32 + offset];
+        out[row] = row_total;
+    }}
+}}
+
+extern "C" void solve({signature}) {{
+    const dim3 threads(128, 1, 1);
+    const dim3 grid((rows + 3) / 4, 1, 1);
+    kernel<<<grid, threads>>>({arguments});
+    cudaDeviceSynchronize();
+}}
+'''
+
+
+def _cross_entropy_program(
+    declarations: list[str], complexity: str, time_limit_ms: float
+) -> str:
+    signature = ", ".join(declarations)
+    arguments = ", ".join(item.rsplit(" ", 1)[-1].replace("*", "") for item in declarations)
+    return f'''{_program_header(complexity, time_limit_ms, "One block cooperatively reduces each logit row for stable log-sum-exp.")}
+__global__ void kernel({signature}) {{
+    __shared__ float partial[256];
+    const int row = int(blockIdx.x);
+    const int local = int(threadIdx.x);
+    float local_maximum = -CUDART_INF_F;
+    for (int col = local; col < cols; col += 256) {{
+        local_maximum = max(local_maximum, logits[row * cols + col]);
+    }}
+    partial[local] = local_maximum;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {{
+        if (local < stride) partial[local] = max(partial[local], partial[local + stride]);
+        __syncthreads();
+    }}
+    const float maximum = partial[0];
+    __syncthreads();
+    float local_sum = 0.0f;
+    for (int col = local; col < cols; col += 256) {{
+        local_sum += exp(logits[row * cols + col] - maximum);
+    }}
+    partial[local] = local_sum;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {{
+        if (local < stride) partial[local] += partial[local + stride];
+        __syncthreads();
+    }}
+    if (local == 0) {{
+        out[row] = maximum + log(partial[0]) - logits[row * cols + targets[row]];
+    }}
+}}
+
+extern "C" void solve({signature}) {{
+    const dim3 threads(256, 1, 1);
+    const dim3 grid(rows, 1, 1);
+    kernel<<<grid, threads>>>({arguments});
+    cudaDeviceSynchronize();
+}}
+'''
+
+
+def _matrix_power_program(declarations: list[str], complexity: str, time_limit_ms: float) -> str:
+    signature = ", ".join(declarations)
+    header = _program_header(
+        complexity,
+        time_limit_ms,
+        "Binary exponentiation uses ordered, shared-memory-tiled matrix products.",
+    )
+    return f'''{header}
+__global__ void matrix_power_initialize(const float* matrix, float* out, int n, bool identity) {{
+    const int col = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const int row = int(blockIdx.y * blockDim.y + threadIdx.y);
+    if (row < n && col < n) {{
+        out[row * n + col] = identity ? (row == col ? 1.0f : 0.0f) : matrix[row * n + col];
+    }}
+}}
+
+__global__ void matrix_power_matmul(const float* left, const float* right, float* out, int n) {{
+    __shared__ float tile_left[16][16];
+    __shared__ float tile_right[16][16];
+    const int col = int(blockIdx.x * 16 + threadIdx.x);
+    const int row = int(blockIdx.y * 16 + threadIdx.y);
+    float total = 0.0f;
+    for (int tile = 0; tile < n; tile += 16) {{
+        const int left_col = tile + int(threadIdx.x);
+        const int right_row = tile + int(threadIdx.y);
+        tile_left[threadIdx.y][threadIdx.x] = row < n && left_col < n
+            ? left[row * n + left_col] : 0.0f;
+        tile_right[threadIdx.y][threadIdx.x] = right_row < n && col < n
+            ? right[right_row * n + col] : 0.0f;
+        __syncthreads();
+        for (int inner = 0; inner < 16; ++inner) {{
+            total += tile_left[threadIdx.y][inner] * tile_right[inner][threadIdx.x];
+        }}
+        __syncthreads();
+    }}
+    if (row < n && col < n) out[row * n + col] = total;
+}}
+
+extern "C" void solve({signature}) {{
+    static float* result_storage = nullptr;
+    static float* temporary_storage = nullptr;
+    static size_t capacity = 0;
+    const size_t count = size_t(n) * size_t(n);
+    if (count > capacity) {{
+        if (result_storage) cudaFree(result_storage);
+        if (temporary_storage) cudaFree(temporary_storage);
+        if (cudaMalloc(reinterpret_cast<void**>(&result_storage), count * sizeof(float)) != cudaSuccess) return;
+        if (cudaMalloc(reinterpret_cast<void**>(&temporary_storage), count * sizeof(float)) != cudaSuccess) return;
+        capacity = count;
+    }}
+
+    const dim3 threads(16, 16, 1);
+    const dim3 blocks((n + 15) / 16, (n + 15) / 16, 1);
+    if (exponent == 0) {{
+        matrix_power_initialize<<<blocks, threads>>>(matrix, out, n, true);
+        cudaDeviceSynchronize();
+        return;
+    }}
+
+    matrix_power_initialize<<<blocks, threads>>>(matrix, result_storage, n, false);
+    int highest_bit = 0;
+    for (int value = exponent; value > 1; value >>= 1) ++highest_bit;
+    float* result = result_storage;
+    float* temporary = temporary_storage;
+    for (int bit = highest_bit - 1; bit >= 0; --bit) {{
+        matrix_power_matmul<<<blocks, threads>>>(result, result, temporary, n);
+        float* swap = result; result = temporary; temporary = swap;
+        if ((exponent & (1 << bit)) != 0) {{
+            matrix_power_matmul<<<blocks, threads>>>(result, matrix, temporary, n);
+            swap = result; result = temporary; temporary = swap;
+        }}
+    }}
+    cudaMemcpy(out, result, count * sizeof(float), cudaMemcpyDeviceToDevice);
+    cudaDeviceSynchronize();
+}}
+'''
+
+
+def _linear_attention_program(declarations: list[str], complexity: str, time_limit_ms: float) -> str:
+    signature = ", ".join(declarations)
+    header = _program_header(
+        complexity,
+        time_limit_ms,
+        "Two independent reductions run on separate streams before the output projection.",
+    )
+    return f'''{header}
+// Build the feature-space value summary K_phi^T V. Each output is owned by
+// one thread, avoiding atomics and making accumulation order deterministic.
+__global__ void linear_attention_kv(
+    const float* k, const float* v, float* summary, int seq, int dim, int value_dim
+) {{
+    const int value_feature = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const int key_feature = int(blockIdx.y * blockDim.y + threadIdx.y);
+    if (key_feature < dim && value_feature < value_dim) {{
+        float total = 0.0f;
+        for (int token = 0; token < seq; ++token) {{
+            const float key_value = max(k[token * dim + key_feature], 0.0f) + 1.0f;
+            total += key_value * v[token * value_dim + value_feature];
+        }}
+        summary[key_feature * value_dim + value_feature] = total;
+    }}
+}}
+
+// The denominator needs only the feature-wise sum of transformed keys. This
+// reduction is independent of K_phi^T V, so it can overlap on another stream.
+__global__ void linear_attention_key_sum(const float* k, float* key_sum, int seq, int dim) {{
+    const int feature = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (feature < dim) {{
+        float total = 0.0f;
+        for (int token = 0; token < seq; ++token) {{
+            total += max(k[token * dim + feature], 0.0f) + 1.0f;
+        }}
+        key_sum[feature] = total;
+    }}
+}}
+
+// Project every transformed query through the two summaries. This replaces
+// the quadratic query-key loop with linear feature-space work.
+__global__ void linear_attention_output(
+    const float* q, const float* summary, const float* key_sum, float* out,
+    int seq, int dim, int value_dim
+) {{
+    const int value_feature = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const int token = int(blockIdx.y * blockDim.y + threadIdx.y);
+    if (token < seq && value_feature < value_dim) {{
+        float numerator = 0.0f;
+        float denominator = 0.0f;
+        for (int feature = 0; feature < dim; ++feature) {{
+            const float query_value = max(q[token * dim + feature], 0.0f) + 1.0f;
+            numerator += query_value * summary[feature * value_dim + value_feature];
+            denominator += query_value * key_sum[feature];
+        }}
+        out[token * value_dim + value_feature] = numerator / denominator;
+    }}
+}}
+
+extern "C" void solve({signature}) {{
+    static float* summary = nullptr;
+    static float* key_sum = nullptr;
+    static size_t summary_capacity = 0;
+    static size_t key_capacity = 0;
+    static cudaStream_t summary_stream = nullptr;
+    static cudaStream_t key_stream = nullptr;
+
+    // Keep scratch buffers and streams alive across warmed benchmark attempts.
+    const size_t summary_count = size_t(dim) * size_t(value_dim);
+    if (summary_count > summary_capacity) {{
+        if (summary) cudaFree(summary);
+        if (cudaMalloc(reinterpret_cast<void**>(&summary), summary_count * sizeof(float)) != cudaSuccess) return;
+        summary_capacity = summary_count;
+    }}
+    if (size_t(dim) > key_capacity) {{
+        if (key_sum) cudaFree(key_sum);
+        if (cudaMalloc(reinterpret_cast<void**>(&key_sum), size_t(dim) * sizeof(float)) != cudaSuccess) return;
+        key_capacity = size_t(dim);
+    }}
+    if (!summary_stream) cudaStreamCreateWithFlags(&summary_stream, cudaStreamNonBlocking);
+    if (!key_stream) cudaStreamCreateWithFlags(&key_stream, cudaStreamNonBlocking);
+
+    // Run the independent summaries concurrently, then join before projection.
+    const dim3 summary_threads(16, 16, 1);
+    const dim3 summary_blocks((value_dim + 15) / 16, (dim + 15) / 16, 1);
+    linear_attention_kv<<<summary_blocks, summary_threads, 0, summary_stream>>>(
+        k, v, summary, seq, dim, value_dim
+    );
+    linear_attention_key_sum<<<(dim + 255) / 256, 256, 0, key_stream>>>(k, key_sum, seq, dim);
+    cudaStreamSynchronize(summary_stream);
+    cudaStreamSynchronize(key_stream);
+
+    const dim3 output_threads(16, 16, 1);
+    const dim3 output_blocks((value_dim + 15) / 16, (seq + 15) / 16, 1);
+    linear_attention_output<<<output_blocks, output_threads>>>(
+        q, summary, key_sum, out, seq, dim, value_dim
+    );
+    cudaDeviceSynchronize();
+}}
+'''
+
+
+def _scan_program(
+    declarations: list[str], complexity: str, time_limit_ms: float, *, exclusive: bool
+) -> str:
+    signature = ", ".join(declarations)
+    mode = "exclusive" if exclusive else "inclusive"
+    header = _program_header(
+        complexity,
+        time_limit_ms,
+        f"A hierarchical shared-memory scan produces the {mode} prefix in linear total work.",
+    )
+    # Exclusive scan needs the completed inclusive prefix as an intermediate.
+    # Store it in the first n scratch elements; the remaining scratch space is
+    # reserved for the hierarchy's progressively smaller tile-sum arrays.
+    destination = "scratch" if exclusive else "out"
+    finalize = '''
+    // Shift the completed inclusive prefix into the requested exclusive form.
+    scan_make_exclusive<<<(n + 255) / 256, 256>>>(scratch, out, n);
+''' if exclusive else ""
+    scratch_offset = "n" if exclusive else "0"
+    return f'''{header}
+// Scan one 256-value tile and publish its aggregate for the next hierarchy
+// level. The fixed-size in-block scan keeps total work linear in n.
+__global__ void scan_tiles(
+    const int* input, int* output, int* tile_sums, int count
+) {{
+    __shared__ int values[256];
+    const int local = int(threadIdx.x);
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    values[local] = index < count ? input[index] : 0.0f;
+    __syncthreads();
+    for (int offset = 1; offset < int(blockDim.x); offset <<= 1) {{
+        const int addend = local >= offset ? values[local - offset] : 0;
+        __syncthreads();
+        if (local >= offset) values[local] += addend;
+        __syncthreads();
+    }}
+    if (index < count) output[index] = values[local];
+    if (local == int(blockDim.x) - 1) tile_sums[blockIdx.x] = values[local];
+}}
+
+// Once parent tile sums have themselves been scanned, add the preceding
+// parent's prefix to every value in each child tile.
+__global__ void scan_add_tile_offsets(int* values, const int* tile_sums, int count) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < count && blockIdx.x > 0) values[index] += tile_sums[blockIdx.x - 1];
+}}
+
+__global__ void scan_make_exclusive(const int* inclusive, int* out, int count) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < count) out[index] = index == 0 ? 0.0f : inclusive[index - 1];
+}}
+
+extern "C" void solve({signature}) {{
+    static int* scratch = nullptr;
+    static size_t capacity = 0;
+    const size_t required = size_t(n) * 2 + 32;
+    if (required > capacity) {{
+        if (scratch) cudaFree(scratch);
+        if (cudaMalloc(reinterpret_cast<void**>(&scratch), required * sizeof(int)) != cudaSuccess) return;
+        capacity = required;
+    }}
+
+    // Build successively smaller scans. Level zero writes the user-visible
+    // inclusive result; higher levels scan the preceding level's tile sums.
+    int* level_values[16];
+    int* level_sums[16];
+    int level_counts[16];
+    int level_count = 0;
+    int* cursor = scratch + {scratch_offset};
+    const int* input = x;
+    int* output = {destination};
+    int count = n;
+    while (true) {{
+        const int tiles = (count + 255) / 256;
+        int* sums = cursor;
+        cursor += tiles;
+        scan_tiles<<<tiles, 256>>>(input, output, sums, count);
+        level_values[level_count] = output;
+        level_sums[level_count] = sums;
+        level_counts[level_count] = count;
+        ++level_count;
+        if (tiles == 1) break;
+        input = sums;
+        output = sums;
+        count = tiles;
+    }}
+
+    // Propagate globally scanned tile totals back down to the full array.
+    for (int level = level_count - 2; level >= 0; --level) {{
+        scan_add_tile_offsets<<<(level_counts[level] + 255) / 256, 256>>>(
+            level_values[level], level_sums[level], level_counts[level]
+        );
+    }}
+{finalize}
+    cudaDeviceSynchronize();
+}}
+'''
+
+
+def _sampled_integral_program(
+    declarations: list[str], complexity: str, time_limit_ms: float
+) -> str:
+    signature = ", ".join(declarations)
+    header = _program_header(
+        complexity,
+        time_limit_ms,
+        "Successive shared-memory reduction kernels shrink the samples to one integral estimate.",
+    )
+    return f'''{header}
+// Reduce one 256-sample tile to a single partial sum. Reusing this kernel for
+// every hierarchy level keeps the launcher small and the data flow visible.
+__global__ void integral_reduce_tiles(const float* input, float* partials, int count) {{
+    __shared__ float values[256];
+    const int local = int(threadIdx.x);
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    values[local] = index < count ? input[index] : 0.0f;
+    __syncthreads();
+    for (int stride = int(blockDim.x) / 2; stride > 0; stride >>= 1) {{
+        if (local < stride) values[local] += values[local + stride];
+        __syncthreads();
+    }}
+    if (local == 0) partials[blockIdx.x] = values[0];
+}}
+
+// Apply the interval width only once after the reduction has completed.
+__global__ void integral_scale(const float* total, float* result, float scale) {{
+    if (blockIdx.x == 0 && threadIdx.x == 0) result[0] = total[0] * scale;
+}}
+
+extern "C" void solve({signature}) {{
+    static float* scratch_a = nullptr;
+    static float* scratch_b = nullptr;
+    static size_t capacity = 0;
+    const size_t first_level = size_t((n + 255) / 256);
+    if (first_level > capacity) {{
+        if (scratch_a) cudaFree(scratch_a);
+        if (scratch_b) cudaFree(scratch_b);
+        if (cudaMalloc(reinterpret_cast<void**>(&scratch_a), first_level * sizeof(float)) != cudaSuccess) return;
+        if (cudaMalloc(reinterpret_cast<void**>(&scratch_b), first_level * sizeof(float)) != cudaSuccess) return;
+        capacity = first_level;
+    }}
+
+    // Launch each dependent level on the default stream. Stream ordering is
+    // sufficient here; synchronizing after every launch would only add stalls.
+    const float* input = values;
+    float* output = scratch_a;
+    int count = n;
+    bool write_a = true;
+    while (count > 1) {{
+        const int blocks = (count + 255) / 256;
+        integral_reduce_tiles<<<blocks, 256>>>(input, output, count);
+        input = output;
+        count = blocks;
+        write_a = !write_a;
+        output = write_a ? scratch_a : scratch_b;
+    }}
+    const float scale = (high - low) / static_cast<float>(n);
+    integral_scale<<<1, 1>>>(input, out, scale);
+    cudaDeviceSynchronize();
+}}
+'''
+
+
+def _bitonic_program(
+    declarations: list[str], complexity: str, time_limit_ms: float, *, topk: bool
+) -> str:
+    signature = ", ".join(declarations)
+    mode = "descending top-k" if topk else "ascending sort"
+    header = _program_header(
+        complexity,
+        time_limit_ms,
+        f"A padded bitonic network performs the {mode} with globally ordered stages.",
+    )
+    descending = "true" if topk else "false"
+    output_count = "k" if topk else "n"
+    padding = "(-2147483647 - 1)" if topk else "2147483647"
+    return f'''{header}
+// Copy the input into a power-of-two work array and fill inactive lanes with
+// a sentinel that naturally falls outside the requested result.
+__global__ void bitonic_prepare(
+    const int* input, int* values, int count, int padded_count, int padding
+) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < padded_count) values[index] = index < count ? input[index] : padding;
+}}
+
+// Execute one compare-exchange stage. Consecutive launches remain on the
+// default stream because every stage consumes the preceding stage's ordering.
+__global__ void bitonic_stage(
+    int* values, int padded_count, int sequence_size, int comparison_stride, bool descending
+) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const int partner = index ^ comparison_stride;
+    if (index < padded_count && partner > index && partner < padded_count) {{
+        bool ascending = (index & sequence_size) == 0;
+        if (descending) ascending = !ascending;
+        const int left = values[index];
+        const int right = values[partner];
+        if ((ascending && left > right) || (!ascending && left < right)) {{
+            values[index] = right;
+            values[partner] = left;
+        }}
+    }}
+}}
+
+__global__ void bitonic_copy(const int* values, int* out, int count) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < count) out[index] = values[index];
+}}
+
+extern "C" void solve({signature}) {{
+    int padded_count = 1;
+    while (padded_count < n) padded_count <<= 1;
+    static int* values = nullptr;
+    static size_t capacity = 0;
+    if (size_t(padded_count) > capacity) {{
+        if (values) cudaFree(values);
+        if (cudaMalloc(reinterpret_cast<void**>(&values), size_t(padded_count) * sizeof(int)) != cudaSuccess) return;
+        capacity = size_t(padded_count);
+    }}
+
+    // The host launcher expresses the sorting network directly. No device-wide
+    // synchronization is needed between stages because one stream preserves order.
+    bitonic_prepare<<<(padded_count + 255) / 256, 256>>>(
+        x, values, n, padded_count, {padding}
+    );
+    for (int sequence_size = 2; sequence_size <= padded_count; sequence_size <<= 1) {{
+        for (int stride = sequence_size >> 1; stride > 0; stride >>= 1) {{
+            bitonic_stage<<<(padded_count + 255) / 256, 256>>>(
+                values, padded_count, sequence_size, stride, {descending}
+            );
+        }}
+    }}
+    bitonic_copy<<<({output_count} + 255) / 256, 256>>>(values, out, {output_count});
+    cudaDeviceSynchronize();
+}}
+'''
+
+
+def _signed_radix_program(
+    declarations: list[str], complexity: str, time_limit_ms: float, *, topk: bool
+) -> str:
+    """Order signed integers in 32 stable linear-work radix passes."""
+    signature = ", ".join(declarations)
+    output_count = "k" if topk else "n"
+    reverse = "true" if topk else "false"
+    summary = (
+        "Stable signed radix ordering emits only the requested descending prefix."
+        if topk else
+        "Stable signed radix ordering replaces the quadratic-stage bitonic network."
+    )
+    return f'''{_program_header(complexity, time_limit_ms, summary)}
+__global__ void signed_radix_prepare(const int* input, uint32_t* values, int count) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < count) values[index] = static_cast<uint32_t>(input[index]) ^ 0x80000000u;
+}}
+
+__global__ void signed_radix_mark(
+    const uint32_t* values, int* zero_prefix, int count, int bit
+) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < count) zero_prefix[index] = ((values[index] >> bit) & 1u) == 0u ? 1 : 0;
+}}
+
+// Scan one flag tile and publish its aggregate for the hierarchy above it.
+__global__ void signed_radix_scan(
+    const int* input, int* output, int* tile_sums, int count
+) {{
+    __shared__ int values[256];
+    const int local = int(threadIdx.x);
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    values[local] = index < count ? input[index] : 0;
+    __syncthreads();
+    for (int offset = 1; offset < 256; offset <<= 1) {{
+        const int addend = local >= offset ? values[local - offset] : 0;
+        __syncthreads();
+        if (local >= offset) values[local] += addend;
+        __syncthreads();
+    }}
+    if (index < count) output[index] = values[local];
+    if (local == 255) tile_sums[blockIdx.x] = values[local];
+}}
+
+__global__ void signed_radix_add_offsets(
+    int* values, const int* scanned_tile_sums, int count
+) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < count && blockIdx.x > 0) values[index] += scanned_tile_sums[blockIdx.x - 1];
+}}
+
+__global__ void signed_radix_scatter(
+    const uint32_t* input, uint32_t* output, const int* zero_prefix, int count, int bit
+) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < count) {{
+        const bool zero = ((input[index] >> bit) & 1u) == 0u;
+        const int zero_count = zero_prefix[count - 1];
+        const int destination = zero
+            ? zero_prefix[index] - 1
+            : zero_count + index - zero_prefix[index];
+        output[destination] = input[index];
+    }}
+}}
+
+__global__ void signed_radix_finish(
+    const uint32_t* values, int* out, int count, int emitted, bool reverse
+) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < emitted) {{
+        const int source = reverse ? count - 1 - index : index;
+        out[index] = static_cast<int>(values[source] ^ 0x80000000u);
+    }}
+}}
+
+extern "C" void solve({signature}) {{
+    static uint32_t* values_a = nullptr;
+    static uint32_t* values_b = nullptr;
+    static int* zero_prefix = nullptr;
+    static int* hierarchy = nullptr;
+    static size_t capacity = 0;
+    if (size_t(n) > capacity) {{
+        if (values_a) cudaFree(values_a);
+        if (values_b) cudaFree(values_b);
+        if (zero_prefix) cudaFree(zero_prefix);
+        if (hierarchy) cudaFree(hierarchy);
+        if (cudaMalloc(reinterpret_cast<void**>(&values_a), size_t(n) * sizeof(uint32_t)) != cudaSuccess) return;
+        if (cudaMalloc(reinterpret_cast<void**>(&values_b), size_t(n) * sizeof(uint32_t)) != cudaSuccess) return;
+        if (cudaMalloc(reinterpret_cast<void**>(&zero_prefix), size_t(n) * sizeof(int)) != cudaSuccess) return;
+        if (cudaMalloc(reinterpret_cast<void**>(&hierarchy), (size_t(n) + 32) * sizeof(int)) != cudaSuccess) return;
+        capacity = size_t(n);
+    }}
+
+    signed_radix_prepare<<<(n + 255) / 256, 256>>>(x, values_a, n);
+    uint32_t* input = values_a;
+    uint32_t* output = values_b;
+    for (int bit = 0; bit < 32; ++bit) {{
+        signed_radix_mark<<<(n + 255) / 256, 256>>>(input, zero_prefix, n, bit);
+        int* level_values[16];
+        int* level_sums[16];
+        int level_counts[16];
+        int levels = 0;
+        int* cursor = hierarchy;
+        const int* scan_input = zero_prefix;
+        int* scan_output = zero_prefix;
+        int count = n;
+        while (true) {{
+            const int tiles = (count + 255) / 256;
+            int* sums = cursor;
+            cursor += tiles;
+            signed_radix_scan<<<tiles, 256>>>(scan_input, scan_output, sums, count);
+            level_values[levels] = scan_output;
+            level_sums[levels] = sums;
+            level_counts[levels] = count;
+            ++levels;
+            if (tiles == 1) break;
+            scan_input = sums;
+            scan_output = sums;
+            count = tiles;
+        }}
+        for (int level = levels - 2; level >= 0; --level) {{
+            signed_radix_add_offsets<<<(level_counts[level] + 255) / 256, 256>>>(
+                level_values[level], level_sums[level], level_counts[level]
+            );
+        }}
+        signed_radix_scatter<<<(n + 255) / 256, 256>>>(
+            input, output, zero_prefix, n, bit
+        );
+        uint32_t* swap = input; input = output; output = swap;
+    }}
+    signed_radix_finish<<<({output_count} + 255) / 256, 256>>>(
+        input, out, n, {output_count}, {reverse}
+    );
+    cudaDeviceSynchronize();
+}}
+'''
+
+
+def _radix_sort_program(
+    declarations: list[str], complexity: str, time_limit_ms: float
+) -> str:
+    signature = ", ".join(declarations)
+    header = _program_header(
+        complexity,
+        time_limit_ms,
+        "Thirty-two stable binary partitions implement an unsigned least-significant-bit radix sort.",
+    )
+    return f'''{header}
+// Mark zero bits for the current radix pass.
+__global__ void radix_mark_zeros(const uint32_t* values, int* prefix, int count, int bit) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < count) prefix[index] = ((values[index] >> bit) & 1u) == 0u ? 1 : 0;
+}}
+
+// Hierarchically scan zero-bit flags. This is the same reusable building
+// block used by production compaction and radix-partition pipelines.
+__global__ void radix_scan_tiles(
+    const int* input, int* output, int* tile_sums, int count
+) {{
+    __shared__ int values[256];
+    const int local = int(threadIdx.x);
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    values[local] = index < count ? input[index] : 0;
+    __syncthreads();
+    for (int offset = 1; offset < int(blockDim.x); offset <<= 1) {{
+        const int addend = local >= offset ? values[local - offset] : 0;
+        __syncthreads();
+        if (local >= offset) values[local] += addend;
+        __syncthreads();
+    }}
+    if (index < count) output[index] = values[local];
+    if (local == int(blockDim.x) - 1) tile_sums[blockIdx.x] = values[local];
+}}
+
+__global__ void radix_add_offsets(int* values, const int* tile_sums, int count) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < count && blockIdx.x > 0) values[index] += tile_sums[blockIdx.x - 1];
+}}
+
+// Scatter zero-bit values before one-bit values while preserving the order
+// within both groups, which makes all later radix passes stable.
+__global__ void radix_scatter(
+    const uint32_t* input, uint32_t* output, const int* zero_prefix, int count, int bit
+) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < count) {{
+        const bool is_zero = ((input[index] >> bit) & 1u) == 0u;
+        const int zero_count = zero_prefix[count - 1];
+        const int destination = is_zero
+            ? zero_prefix[index] - 1
+            : zero_count + index - zero_prefix[index];
+        output[destination] = input[index];
+    }}
+}}
+
+__global__ void radix_copy(const uint32_t* input, uint32_t* output, int count) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < count) output[index] = input[index];
+}}
+
+extern "C" void solve({signature}) {{
+    static uint32_t* values_a = nullptr;
+    static uint32_t* values_b = nullptr;
+    static int* prefix = nullptr;
+    static int* hierarchy = nullptr;
+    static size_t capacity = 0;
+    if (size_t(n) > capacity) {{
+        if (values_a) cudaFree(values_a);
+        if (values_b) cudaFree(values_b);
+        if (prefix) cudaFree(prefix);
+        if (hierarchy) cudaFree(hierarchy);
+        if (cudaMalloc(reinterpret_cast<void**>(&values_a), size_t(n) * sizeof(uint32_t)) != cudaSuccess) return;
+        if (cudaMalloc(reinterpret_cast<void**>(&values_b), size_t(n) * sizeof(uint32_t)) != cudaSuccess) return;
+        if (cudaMalloc(reinterpret_cast<void**>(&prefix), size_t(n) * sizeof(int)) != cudaSuccess) return;
+        if (cudaMalloc(reinterpret_cast<void**>(&hierarchy), (size_t(n) + 32) * sizeof(int)) != cudaSuccess) return;
+        capacity = size_t(n);
+    }}
+    radix_copy<<<(n + 255) / 256, 256>>>(x, values_a, n);
+    uint32_t* input = values_a;
+    uint32_t* output = values_b;
+
+    // Each bit performs mark, hierarchical prefix scan, and stable scatter.
+    for (int bit = 0; bit < 32; ++bit) {{
+        radix_mark_zeros<<<(n + 255) / 256, 256>>>(input, prefix, n, bit);
+        int* level_values[16];
+        int* level_sums[16];
+        int level_counts[16];
+        int level_count = 0;
+        int* cursor = hierarchy;
+        const int* scan_input = prefix;
+        int* scan_output = prefix;
+        int count = n;
+        while (true) {{
+            const int tiles = (count + 255) / 256;
+            int* sums = cursor;
+            cursor += tiles;
+            radix_scan_tiles<<<tiles, 256>>>(scan_input, scan_output, sums, count);
+            level_values[level_count] = scan_output;
+            level_sums[level_count] = sums;
+            level_counts[level_count] = count;
+            ++level_count;
+            if (tiles == 1) break;
+            scan_input = sums;
+            scan_output = sums;
+            count = tiles;
+        }}
+        for (int level = level_count - 2; level >= 0; --level) {{
+            radix_add_offsets<<<(level_counts[level] + 255) / 256, 256>>>(
+                level_values[level], level_sums[level], level_counts[level]
+            );
+        }}
+        radix_scatter<<<(n + 255) / 256, 256>>>(input, output, prefix, n, bit);
+        uint32_t* swap = input; input = output; output = swap;
+    }}
+    radix_copy<<<(n + 255) / 256, 256>>>(input, out, n);
+    cudaDeviceSynchronize();
+}}
+'''
+
+
+def _fft_program(
+    declarations: list[str], complexity: str, time_limit_ms: float
+) -> str:
+    signature = ", ".join(declarations)
+    header = _program_header(
+        complexity,
+        time_limit_ms,
+        "Power-of-two inputs use iterative radix-2 FFT stages; other lengths use a direct fallback.",
+    )
+    return f'''{header}
+// Reorder samples into bit-reversed positions so every later butterfly can
+// operate in place without an additional global scratch buffer.
+__global__ void fft_bit_reverse(
+    const float* real, const float* imag, float* out_real, float* out_imag,
+    int n, int bit_count
+) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < n) {{
+        int value = index;
+        int reversed = 0;
+        for (int bit = 0; bit < bit_count; ++bit) {{
+            reversed = (reversed << 1) | (value & 1);
+            value >>= 1;
+        }}
+        out_real[reversed] = real[index];
+        out_imag[reversed] = imag[index];
+    }}
+}}
+
+// Execute one radix-2 butterfly stage. Stages share one ordered stream because
+// each doubles the transform span produced by its predecessor.
+__global__ void fft_stage(float* real, float* imag, int n, int span) {{
+    const int butterfly = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (butterfly < n / 2) {{
+        const int half = span / 2;
+        const int group = butterfly / half;
+        const int offset = butterfly % half;
+        const int left = group * span + offset;
+        const int right = left + half;
+        const float angle = -2.0f * 3.14159265358979323846f * offset / span;
+        const float cosine = cos(angle);
+        const float sine = sin(angle);
+        const float right_real = real[right];
+        const float right_imag = imag[right];
+        const float rotated_real = right_real * cosine - right_imag * sine;
+        const float rotated_imag = right_real * sine + right_imag * cosine;
+        const float left_real = real[left];
+        const float left_imag = imag[left];
+        real[left] = left_real + rotated_real;
+        imag[left] = left_imag + rotated_imag;
+        real[right] = left_real - rotated_real;
+        imag[right] = left_imag - rotated_imag;
+    }}
+}}
+
+// Arbitrary lengths are still correct. The direct transform keeps the public
+// contract general while the benchmark exercises the fast radix-2 path.
+__global__ void fft_direct(
+    const float* real, const float* imag, float* out_real, float* out_imag, int n
+) {{
+    const int frequency = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (frequency < n) {{
+        float real_sum = 0.0f;
+        float imag_sum = 0.0f;
+        for (int sample = 0; sample < n; ++sample) {{
+            const float angle = -2.0f * 3.14159265358979323846f * frequency * sample / n;
+            const float cosine = cos(angle);
+            const float sine = sin(angle);
+            real_sum += real[sample] * cosine - imag[sample] * sine;
+            imag_sum += real[sample] * sine + imag[sample] * cosine;
+        }}
+        out_real[frequency] = real_sum;
+        out_imag[frequency] = imag_sum;
+    }}
+}}
+
+extern "C" void solve({signature}) {{
+    const bool power_of_two = n > 0 && (n & (n - 1)) == 0;
+    if (!power_of_two) {{
+        fft_direct<<<(n + 255) / 256, 256>>>(real, imag, out_real, out_imag, n);
+        cudaDeviceSynchronize();
+        return;
+    }}
+
+    int bit_count = 0;
+    for (int value = n; value > 1; value >>= 1) ++bit_count;
+    fft_bit_reverse<<<(n + 255) / 256, 256>>>(
+        real, imag, out_real, out_imag, n, bit_count
+    );
+    for (int span = 2; span <= n; span <<= 1) {{
+        fft_stage<<<((n / 2) + 255) / 256, 256>>>(out_real, out_imag, n, span);
+    }}
+    cudaDeviceSynchronize();
+}}
+'''
+
+
+def _grid_bfs_program(
+    declarations: list[str], complexity: str, time_limit_ms: float
+) -> str:
+    signature = ", ".join(declarations)
+    header = _program_header(
+        complexity,
+        time_limit_ms,
+        "Two device frontier queues advance breadth-first search one level at a time.",
+    )
+    return f'''{header}
+// Initialize distances and seed the first frontier. The source is always the
+// sole distance-zero vertex, while every other cell begins unreached.
+__global__ void bfs_initialize(
+    int* distances, int* frontier, int* counts, int total, int source, int infinity
+) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    // Give each distance exactly one writer. A separate thread must not race
+    // with thread zero while seeding a nonzero source vertex.
+    if (index < total) distances[index] = index == source ? 0 : infinity;
+    if (index == 0) {{
+        frontier[0] = source;
+        counts[0] = 1;
+        counts[1] = 0;
+    }}
+}}
+
+// Expand one BFS level. atomicCAS claims each newly reached cell exactly once,
+// and atomicAdd reserves its position in the next frontier queue.
+__global__ void bfs_expand(
+    const int* grid, int* distances, const int* current_frontier, int* next_frontier,
+    int* next_count, int current_count, int rows, int cols, int infinity
+) {{
+    const int item = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (item >= current_count) return;
+    const int vertex = current_frontier[item];
+    const int row = vertex / cols;
+    const int col = vertex % cols;
+    const int candidates[4] = {{
+        row > 0 ? vertex - cols : -1,
+        row + 1 < rows ? vertex + cols : -1,
+        col > 0 ? vertex - 1 : -1,
+        col + 1 < cols ? vertex + 1 : -1
+    }};
+    const int next_distance = distances[vertex] + 1;
+    for (int direction = 0; direction < 4; ++direction) {{
+        const int neighbor = candidates[direction];
+        if (neighbor < 0 || grid[neighbor] != 0) continue;
+        if (atomicCAS(&distances[neighbor], infinity, next_distance) == infinity) {{
+            const int destination = atomicAdd(next_count, 1);
+            next_frontier[destination] = neighbor;
+        }}
+    }}
+}}
+
+extern "C" void solve({signature}) {{
+    static int* frontier_a = nullptr;
+    static int* frontier_b = nullptr;
+    static int* counts = nullptr;
+    static size_t capacity = 0;
+    const int total = rows * cols;
+    if (size_t(total) > capacity) {{
+        if (frontier_a) cudaFree(frontier_a);
+        if (frontier_b) cudaFree(frontier_b);
+        if (counts) cudaFree(counts);
+        if (cudaMalloc(reinterpret_cast<void**>(&frontier_a), size_t(total) * sizeof(int)) != cudaSuccess) return;
+        if (cudaMalloc(reinterpret_cast<void**>(&frontier_b), size_t(total) * sizeof(int)) != cudaSuccess) return;
+        if (cudaMalloc(reinterpret_cast<void**>(&counts), 2 * sizeof(int)) != cudaSuccess) return;
+        capacity = size_t(total);
+    }}
+
+    bfs_initialize<<<(total + 255) / 256, 256>>>(
+        distances, frontier_a, counts, total, source, infinity
+    );
+    int* current = frontier_a;
+    int* next = frontier_b;
+    int current_count = 1;
+
+    // A small device-to-host count transfer terminates each dependent level.
+    // Independent levels cannot overlap, so additional streams would not help.
+    while (current_count > 0) {{
+        cudaMemset(counts + 1, 0, sizeof(int));
+        bfs_expand<<<(current_count + 255) / 256, 256>>>(
+            grid, distances, current, next, counts + 1, current_count,
+            rows, cols, infinity
+        );
+        cudaMemcpy(&current_count, counts + 1, sizeof(int), cudaMemcpyDeviceToHost);
+        int* swap = current; current = next; next = swap;
+    }}
+    cudaDeviceSynchronize();
+}}
+'''
+
+
+def _compaction_program(
+    declarations: list[str], complexity: str, time_limit_ms: float
+) -> str:
+    signature = ", ".join(declarations)
+    header = _program_header(
+        complexity,
+        time_limit_ms,
+        "A predicate scan computes stable output positions before a parallel scatter.",
+    )
+    return f'''{header}
+__global__ void compact_mark(const int* input, int* prefix, int n) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < n) prefix[index] = input[index] > 0 ? 1 : 0;
+}}
+
+// Scan one tile of predicate flags and expose its aggregate to the next level.
+__global__ void compact_scan_tiles(
+    const int* input, int* output, int* tile_sums, int count
+) {{
+    __shared__ int values[256];
+    const int local = int(threadIdx.x);
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    values[local] = index < count ? input[index] : 0;
+    __syncthreads();
+    for (int offset = 1; offset < int(blockDim.x); offset <<= 1) {{
+        const int addend = local >= offset ? values[local - offset] : 0;
+        __syncthreads();
+        if (local >= offset) values[local] += addend;
+        __syncthreads();
+    }}
+    if (index < count) output[index] = values[local];
+    if (local == int(blockDim.x) - 1) tile_sums[blockIdx.x] = values[local];
+}}
+
+__global__ void compact_add_offsets(int* values, const int* tile_sums, int count) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < count && blockIdx.x > 0) values[index] += tile_sums[blockIdx.x - 1];
+}}
+
+// Stable prefix positions let all retained values scatter concurrently.
+__global__ void compact_scatter(
+    const int* input, const int* prefix, int* output, int* count, int n
+) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < n && input[index] > 0) output[prefix[index] - 1] = input[index];
+    if (index == 0) count[0] = prefix[n - 1];
+}}
+
+extern "C" void solve({signature}) {{
+    static int* prefix = nullptr;
+    static int* hierarchy = nullptr;
+    static size_t capacity = 0;
+    if (size_t(n) > capacity) {{
+        if (prefix) cudaFree(prefix);
+        if (hierarchy) cudaFree(hierarchy);
+        if (cudaMalloc(reinterpret_cast<void**>(&prefix), size_t(n) * sizeof(int)) != cudaSuccess) return;
+        if (cudaMalloc(reinterpret_cast<void**>(&hierarchy), (size_t(n) + 32) * sizeof(int)) != cudaSuccess) return;
+        capacity = size_t(n);
+    }}
+    cudaMemset(out, 0, size_t(n) * sizeof(int));
+    compact_mark<<<(n + 255) / 256, 256>>>(x, prefix, n);
+
+    // Build and then propagate the hierarchical predicate prefix.
+    int* level_values[16];
+    int* level_sums[16];
+    int level_counts[16];
+    int level_count = 0;
+    int* cursor = hierarchy;
+    const int* scan_input = prefix;
+    int* scan_output = prefix;
+    int value_count = n;
+    while (true) {{
+        const int tiles = (value_count + 255) / 256;
+        int* sums = cursor;
+        cursor += tiles;
+        compact_scan_tiles<<<tiles, 256>>>(scan_input, scan_output, sums, value_count);
+        level_values[level_count] = scan_output;
+        level_sums[level_count] = sums;
+        level_counts[level_count] = value_count;
+        ++level_count;
+        if (tiles == 1) break;
+        scan_input = sums;
+        scan_output = sums;
+        value_count = tiles;
+    }}
+    for (int level = level_count - 2; level >= 0; --level) {{
+        compact_add_offsets<<<(level_counts[level] + 255) / 256, 256>>>(
+            level_values[level], level_sums[level], level_counts[level]
+        );
+    }}
+    compact_scatter<<<(n + 255) / 256, 256>>>(x, prefix, out, count, n);
+    cudaDeviceSynchronize();
+}}
+'''
+
+
+def _ols_program(
+    declarations: list[str], complexity: str, time_limit_ms: float
+) -> str:
+    signature = ", ".join(declarations)
+    header = _program_header(
+        complexity,
+        time_limit_ms,
+        "A parallel Welford covariance reduction avoids cancellation in the regression fit.",
+    )
+    return f'''{header}
+struct OlsState {{
+    double count;
+    double mean_x;
+    double mean_y;
+    double m2_x;
+    double covariance;
+}};
+
+__device__ OlsState ols_merge(OlsState left, OlsState right) {{
+    if (left.count == 0.0) return right;
+    if (right.count == 0.0) return left;
+    const double count = left.count + right.count;
+    const double delta_x = right.mean_x - left.mean_x;
+    const double delta_y = right.mean_y - left.mean_y;
+    const double cross_weight = left.count * right.count / count;
+    return OlsState{{
+        count,
+        left.mean_x + delta_x * right.count / count,
+        left.mean_y + delta_y * right.count / count,
+        left.m2_x + right.m2_x + delta_x * delta_x * cross_weight,
+        left.covariance + right.covariance + delta_x * delta_y * cross_weight
+    }};
+}}
+
+// Form stable partial covariance states without global atomics.
+__global__ void ols_reduce(const float* x, const float* y, OlsState* partials, int n) {{
+    __shared__ OlsState states[256];
+    const int local = int(threadIdx.x);
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    states[local] = index < n
+        ? OlsState{{1.0, double(x[index]), double(y[index]), 0.0, 0.0}}
+        : OlsState{{0.0, 0.0, 0.0, 0.0, 0.0}};
+    __syncthreads();
+    for (int stride = int(blockDim.x) / 2; stride > 0; stride >>= 1) {{
+        if (local < stride) states[local] = ols_merge(states[local], states[local + stride]);
+        __syncthreads();
+    }}
+    if (local == 0) partials[blockIdx.x] = states[0];
+}}
+
+// Merge block states cooperatively, then produce the two scalar coefficients.
+__global__ void ols_finalize(const OlsState* partials, int partial_count, float* out) {{
+    __shared__ OlsState states[256];
+    const int local = int(threadIdx.x);
+    OlsState state{{0.0, 0.0, 0.0, 0.0, 0.0}};
+    for (int index = local; index < partial_count; index += int(blockDim.x)) {{
+        state = ols_merge(state, partials[index]);
+    }}
+    states[local] = state;
+    __syncthreads();
+    for (int stride = int(blockDim.x) / 2; stride > 0; stride >>= 1) {{
+        if (local < stride) states[local] = ols_merge(states[local], states[local + stride]);
+        __syncthreads();
+    }}
+    if (local == 0) {{
+        const double slope = states[0].covariance / states[0].m2_x;
+        out[0] = float(slope);
+        out[1] = float(states[0].mean_y - slope * states[0].mean_x);
+    }}
+}}
+
+extern "C" void solve({signature}) {{
+    const int partial_count = (n + 255) / 256;
+    static OlsState* partials = nullptr;
+    static size_t capacity = 0;
+    if (size_t(partial_count) > capacity) {{
+        if (partials) cudaFree(partials);
+        if (cudaMalloc(reinterpret_cast<void**>(&partials), size_t(partial_count) * sizeof(OlsState)) != cudaSuccess) return;
+        capacity = size_t(partial_count);
+    }}
+    ols_reduce<<<partial_count, 256>>>(x, y, partials, n);
+    ols_finalize<<<1, 256>>>(partials, partial_count, out);
+    cudaDeviceSynchronize();
+}}
+'''
+
+
+def _apsp_program(declarations: list[str], complexity: str, time_limit_ms: float) -> str:
+    signature = ", ".join(declarations)
+    header = _program_header(
+        complexity,
+        time_limit_ms,
+        "Floyd-Warshall keeps its sequential middle-vertex phases but parallelizes every matrix phase.",
+    )
+    return f'''{header}
+// Relax all source-target pairs for one middle vertex in parallel. Launches
+// stay on one stream because phase k + 1 depends on every result from phase k.
+__global__ void apsp_relax(float* distances, int n, int middle) {{
+    const int target = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const int source = int(blockIdx.y * blockDim.y + threadIdx.y);
+    if (source < n && target < n) {{
+        const int index = source * n + target;
+        const float through_middle =
+            distances[source * n + middle] + distances[middle * n + target];
+        distances[index] = min(distances[index], through_middle);
+    }}
+}}
+
+extern "C" void solve({signature}) {{
+    const size_t bytes = size_t(n) * size_t(n) * sizeof(float);
+    cudaMemcpy(out, weights, bytes, cudaMemcpyDeviceToDevice);
+
+    // Default-stream ordering is the global synchronization between phases.
+    const dim3 threads(16, 16, 1);
+    const dim3 blocks((n + 15) / 16, (n + 15) / 16, 1);
+    for (int middle = 0; middle < n; ++middle) {{
+        apsp_relax<<<blocks, threads>>>(out, n, middle);
+    }}
+    cudaDeviceSynchronize();
+}}
+'''
+
+
+def _dft2d_program(declarations: list[str], complexity: str, time_limit_ms: float) -> str:
+    signature = ", ".join(declarations)
+    header = _program_header(
+        complexity,
+        time_limit_ms,
+        "The separable transform performs row DFTs followed by column DFTs.",
+    )
+    return f'''{header}
+// Transform every row. Each thread owns one row-frequency pair and writes a
+// temporary complex value used by the column pass.
+__global__ void dft2d_rows(
+    const float* real, const float* imag, float* temp_real, float* temp_imag,
+    int rows, int cols
+) {{
+    const int frequency = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const int row = int(blockIdx.y * blockDim.y + threadIdx.y);
+    if (row < rows && frequency < cols) {{
+        float real_sum = 0.0f;
+        float imag_sum = 0.0f;
+        for (int sample = 0; sample < cols; ++sample) {{
+            const float angle = -2.0f * 3.14159265358979323846f * frequency * sample / cols;
+            const float cosine = cos(angle);
+            const float sine = sin(angle);
+            const int index = row * cols + sample;
+            real_sum += real[index] * cosine - imag[index] * sine;
+            imag_sum += real[index] * sine + imag[index] * cosine;
+        }}
+        const int index = row * cols + frequency;
+        temp_real[index] = real_sum;
+        temp_imag[index] = imag_sum;
+    }}
+}}
+
+// Transform each temporary column to finish the 2D DFT. This pass must wait
+// for the row transform, so streams would add synchronization without overlap.
+__global__ void dft2d_columns(
+    const float* temp_real, const float* temp_imag, float* out_real, float* out_imag,
+    int rows, int cols
+) {{
+    const int column = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const int frequency = int(blockIdx.y * blockDim.y + threadIdx.y);
+    if (frequency < rows && column < cols) {{
+        float real_sum = 0.0f;
+        float imag_sum = 0.0f;
+        for (int sample = 0; sample < rows; ++sample) {{
+            const float angle = -2.0f * 3.14159265358979323846f * frequency * sample / rows;
+            const float cosine = cos(angle);
+            const float sine = sin(angle);
+            const int index = sample * cols + column;
+            real_sum += temp_real[index] * cosine - temp_imag[index] * sine;
+            imag_sum += temp_real[index] * sine + temp_imag[index] * cosine;
+        }}
+        const int index = frequency * cols + column;
+        out_real[index] = real_sum;
+        out_imag[index] = imag_sum;
+    }}
+}}
+
+extern "C" void solve({signature}) {{
+    static float* temp_real = nullptr;
+    static float* temp_imag = nullptr;
+    static size_t capacity = 0;
+    const size_t count = size_t(rows) * size_t(cols);
+    if (count > capacity) {{
+        if (temp_real) cudaFree(temp_real);
+        if (temp_imag) cudaFree(temp_imag);
+        if (cudaMalloc(reinterpret_cast<void**>(&temp_real), count * sizeof(float)) != cudaSuccess) return;
+        if (cudaMalloc(reinterpret_cast<void**>(&temp_imag), count * sizeof(float)) != cudaSuccess) return;
+        capacity = count;
+    }}
+
+    const dim3 threads(16, 16, 1);
+    const dim3 row_blocks((cols + 15) / 16, (rows + 15) / 16, 1);
+    dft2d_rows<<<row_blocks, threads>>>(real, imag, temp_real, temp_imag, rows, cols);
+    const dim3 column_blocks((cols + 15) / 16, (rows + 15) / 16, 1);
+    dft2d_columns<<<column_blocks, threads>>>(
+        temp_real, temp_imag, out_real, out_imag, rows, cols
+    );
+    cudaDeviceSynchronize();
+}}
+'''
+
+
+def _transformer_program_parts(
+    declarations: list[str], complexity: str, time_limit_ms: float, *, rms: bool
+) -> tuple[str, str, str, str, str]:
+    signature = ", ".join(declarations)
+    operation_name = "RMS normalization and SiLU gating" if rms else "layer normalization and GELU"
+    header = _program_header(
+        complexity,
+        time_limit_ms,
+        f"{operation_name} are split into ordered data-parallel stages.",
+    )
+    normalize_name = "transformer_rms_normalize" if rms else "transformer_layer_normalize"
+    normalize_body = '''
+    float total = 0.0f;
+    for (int feature = int(threadIdx.x); feature < dim; feature += int(blockDim.x)) {
+        const float value = x[row * dim + feature];
+        total += value * value;
+    }
+    shared_values[threadIdx.x] = total;
+    __syncthreads();
+    for (int stride = int(blockDim.x) / 2; stride > 0; stride >>= 1) {
+        if (int(threadIdx.x) < stride) shared_values[threadIdx.x] += shared_values[threadIdx.x + stride];
+        __syncthreads();
+    }
+    const float inverse_scale = 1.0f / sqrt(shared_values[0] / dim + eps);
+    for (int feature = int(threadIdx.x); feature < dim; feature += int(blockDim.x)) {
+        normalized[row * dim + feature] = x[row * dim + feature] * inverse_scale;
+    }
+''' if rms else '''
+    float total = 0.0f;
+    float square_total = 0.0f;
+    for (int feature = int(threadIdx.x); feature < dim; feature += int(blockDim.x)) {
+        const float value = x[row * dim + feature];
+        total += value;
+        square_total += value * value;
+    }
+    shared_values[threadIdx.x] = total;
+    shared_squares[threadIdx.x] = square_total;
+    __syncthreads();
+    for (int stride = int(blockDim.x) / 2; stride > 0; stride >>= 1) {
+        if (int(threadIdx.x) < stride) {
+            shared_values[threadIdx.x] += shared_values[threadIdx.x + stride];
+            shared_squares[threadIdx.x] += shared_squares[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    const float mean = shared_values[0] / dim;
+    const float variance = shared_squares[0] / dim - mean * mean;
+    const float inverse_scale = 1.0f / sqrt(max(variance, 0.0f) + eps);
+    for (int feature = int(threadIdx.x); feature < dim; feature += int(blockDim.x)) {
+        normalized[row * dim + feature] = (x[row * dim + feature] - mean) * inverse_scale;
+    }
+'''
+    activation = (
+        "const float sigmoid = 1.0f / (1.0f + exp(-value));\n"
+        "        activated[index] = value * sigmoid * value;"
+        if rms
+        else
+        "const float coefficient = sqrt(2.0f / 3.14159265358979323846f);\n"
+        "        activated[index] = 0.5f * value * (1.0f + tanh(coefficient * (value + 0.044715f * value * value * value)));"
+    )
+    return signature, header, normalize_name, normalize_body, activation
+
+
+def _row_collective_program(
+    declarations: list[str], complexity: str, time_limit_ms: float, operation: str
+) -> str:
+    signature = ", ".join(declarations)
+    header = _program_header(
+        complexity,
+        time_limit_ms,
+        "One block cooperates on each row using shared-memory reductions.",
+    )
+    if operation == "matvec":
+        kernel = '''__global__ void kernel(
+    const float* matrix, const float* vector, float* out, int rows, int cols
+) {
+    __shared__ float partial[256];
+    const int row = int(blockIdx.x);
+    const int local = int(threadIdx.x);
+
+    // Each thread accumulates a strided portion of the row-vector product.
+    float total = 0.0f;
+    for (int col = local; col < cols; col += int(blockDim.x)) {
+        total += matrix[row * cols + col] * vector[col];
+    }
+    partial[local] = total;
+    __syncthreads();
+
+    // Reduce partial products inside the block and publish one row result.
+    for (int stride = int(blockDim.x) / 2; stride > 0; stride >>= 1) {
+        if (local < stride) partial[local] += partial[local + stride];
+        __syncthreads();
+    }
+    if (local == 0) out[row] = partial[0];
+}
+'''
+        launch = "kernel<<<blocks_per_grid, threads_per_block>>>(matrix, vector, out, rows, cols);"
+    elif operation == "softmax":
+        kernel = '''__global__ void kernel(
+    const float* x, float* out, int rows, int cols, float eps
+) {
+    __shared__ float partial[256];
+    const int row = int(blockIdx.x);
+    const int local = int(threadIdx.x);
+
+    // Find one stable subtraction constant for the complete row.
+    float local_maximum = -CUDART_INF_F;
+    for (int col = local; col < cols; col += int(blockDim.x)) {
+        local_maximum = max(local_maximum, x[row * cols + col]);
+    }
+    partial[local] = local_maximum;
+    __syncthreads();
+    for (int stride = int(blockDim.x) / 2; stride > 0; stride >>= 1) {
+        if (local < stride) partial[local] = max(partial[local], partial[local + stride]);
+        __syncthreads();
+    }
+    const float maximum = partial[0];
+    __syncthreads();
+
+    // Reduce the shifted exponentials, then normalize columns in parallel.
+    float local_sum = 0.0f;
+    for (int col = local; col < cols; col += int(blockDim.x)) {
+        local_sum += exp(x[row * cols + col] - maximum);
+    }
+    partial[local] = local_sum;
+    __syncthreads();
+    for (int stride = int(blockDim.x) / 2; stride > 0; stride >>= 1) {
+        if (local < stride) partial[local] += partial[local + stride];
+        __syncthreads();
+    }
+    const float normalizer = partial[0];
+    for (int col = local; col < cols; col += int(blockDim.x)) {
+        out[row * cols + col] = exp(x[row * cols + col] - maximum) / normalizer;
+    }
+}
+'''
+        launch = "kernel<<<blocks_per_grid, threads_per_block>>>(x, out, rows, cols, eps);"
+    elif operation == "layernorm":
+        kernel = '''__global__ void kernel(
+    const float* x, float* out, int rows, int cols, float eps
+) {
+    __shared__ float sums[256];
+    const int row = int(blockIdx.x);
+    const int local = int(threadIdx.x);
+
+    // Reduce the mean first, then centered squares. This two-pass form avoids
+    // the catastrophic cancellation in E[x^2] - E[x]^2.
+    float local_sum = 0.0f;
+    for (int col = local; col < cols; col += int(blockDim.x)) {
+        local_sum += x[row * cols + col];
+    }
+    sums[local] = local_sum;
+    __syncthreads();
+    for (int stride = int(blockDim.x) / 2; stride > 0; stride >>= 1) {
+        if (local < stride) sums[local] += sums[local + stride];
+        __syncthreads();
+    }
+    const float mean = sums[0] / cols;
+    __syncthreads();
+    float local_variance = 0.0f;
+    for (int col = local; col < cols; col += int(blockDim.x)) {
+        const float centered = x[row * cols + col] - mean;
+        local_variance += centered * centered;
+    }
+    sums[local] = local_variance;
+    __syncthreads();
+    for (int stride = int(blockDim.x) / 2; stride > 0; stride >>= 1) {
+        if (local < stride) sums[local] += sums[local + stride];
+        __syncthreads();
+    }
+    const float variance = sums[0] / cols;
+    const float inverse_scale = 1.0f / sqrt(variance + eps);
+    for (int col = local; col < cols; col += int(blockDim.x)) {
+        out[row * cols + col] = (x[row * cols + col] - mean) * inverse_scale;
+    }
+}
+'''
+        launch = "kernel<<<blocks_per_grid, threads_per_block>>>(x, out, rows, cols, eps);"
+    elif operation == "rmsnorm":
+        kernel = '''__global__ void kernel(
+    const float* x, float* out, int rows, int cols, float eps
+) {
+    __shared__ float square_sums[256];
+    const int row = int(blockIdx.x);
+    const int local = int(threadIdx.x);
+
+    // Reduce the row's squared magnitude cooperatively.
+    float local_square_sum = 0.0f;
+    for (int col = local; col < cols; col += int(blockDim.x)) {
+        const float value = x[row * cols + col];
+        local_square_sum += value * value;
+    }
+    square_sums[local] = local_square_sum;
+    __syncthreads();
+    for (int stride = int(blockDim.x) / 2; stride > 0; stride >>= 1) {
+        if (local < stride) square_sums[local] += square_sums[local + stride];
+        __syncthreads();
+    }
+
+    // Apply the shared inverse RMS to all columns in the row.
+    const float inverse_rms = 1.0f / sqrt(square_sums[0] / cols + eps);
+    for (int col = local; col < cols; col += int(blockDim.x)) {
+        out[row * cols + col] = x[row * cols + col] * inverse_rms;
+    }
+}
+'''
+        launch = "kernel<<<blocks_per_grid, threads_per_block>>>(x, out, rows, cols, eps);"
+    else:
+        raise KeyError(f"No row-collective CUDA solution for '{operation}'.")
+    return f'''{header}
+{kernel}
+extern "C" void solve({signature}) {{
+    const dim3 threads_per_block(256, 1, 1);
+    const dim3 blocks_per_grid(rows, 1, 1);
+    {launch}
+    cudaDeviceSynchronize();
+}}
+'''
+def _transformer_block_program(
+    declarations: list[str], complexity: str, time_limit_ms: float, *, rms: bool
+) -> str:
+    signature, header, normalize_name, normalize_body, activation = _transformer_program_parts(
+        declarations, complexity, time_limit_ms, rms=rms
+    )
+    return f'''{header}
+// Normalize one row per block. Shared-memory reductions avoid recomputing row
+// statistics independently for every output feature.
+__global__ void {normalize_name}(
+    const float* x, float* normalized, int rows, int dim, float eps
+) {{
+    __shared__ float shared_values[256];
+    __shared__ float shared_squares[256];
+    const int row = int(blockIdx.x);
+    if (row >= rows) return;
+{normalize_body}
+}}
+
+// Apply the dense mixing matrix and the first residual connection.
+__global__ void transformer_mix(
+    const float* x, const float* normalized, const float* mix, float* mixed,
+    int rows, int dim
+) {{
+    __shared__ float row_tile[16][16];
+    __shared__ float weight_tile[16][16];
+    const int output = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const int row = int(blockIdx.y * blockDim.y + threadIdx.y);
+    float total = row < rows && output < dim ? x[row * dim + output] : 0.0f;
+    for (int tile = 0; tile < dim; tile += 16) {{
+        const int feature = tile + int(threadIdx.x);
+        const int weight_output = int(blockIdx.x * 16 + threadIdx.y);
+        row_tile[threadIdx.y][threadIdx.x] = row < rows && feature < dim
+            ? normalized[row * dim + feature] : 0.0f;
+        weight_tile[threadIdx.y][threadIdx.x] = weight_output < dim && feature < dim
+            ? mix[weight_output * dim + feature] : 0.0f;
+        __syncthreads();
+        for (int inner = 0; inner < 16; ++inner) {{
+            total += row_tile[threadIdx.y][inner] * weight_tile[threadIdx.x][inner];
+        }}
+        __syncthreads();
+    }}
+    if (row < rows && output < dim) mixed[row * dim + output] = total;
+}}
+
+// Compute the pointwise feed-forward activation once per hidden value.
+__global__ void transformer_activate(const float* mixed, float* activated, int count) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < count) {{
+        const float value = mixed[index];
+        {activation}
+    }}
+}}
+
+// Project activated hidden values and add the second residual connection.
+__global__ void transformer_output(
+    const float* mixed, const float* activated, const float* ff, float* out,
+    int rows, int dim
+) {{
+    __shared__ float activation_tile[16][16];
+    __shared__ float weight_tile[16][16];
+    const int output = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const int row = int(blockIdx.y * blockDim.y + threadIdx.y);
+    float total = row < rows && output < dim ? mixed[row * dim + output] : 0.0f;
+    for (int tile = 0; tile < dim; tile += 16) {{
+        const int hidden = tile + int(threadIdx.x);
+        const int weight_output = int(blockIdx.x * 16 + threadIdx.y);
+        activation_tile[threadIdx.y][threadIdx.x] = row < rows && hidden < dim
+            ? activated[row * dim + hidden] : 0.0f;
+        weight_tile[threadIdx.y][threadIdx.x] = weight_output < dim && hidden < dim
+            ? ff[weight_output * dim + hidden] : 0.0f;
+        __syncthreads();
+        for (int inner = 0; inner < 16; ++inner) {{
+            total += activation_tile[threadIdx.y][inner] * weight_tile[threadIdx.x][inner];
+        }}
+        __syncthreads();
+    }}
+    if (row < rows && output < dim) out[row * dim + output] = total;
+}}
+
+extern "C" void solve({signature}) {{
+    static float* normalized = nullptr;
+    static float* mixed = nullptr;
+    static float* activated = nullptr;
+    static size_t capacity = 0;
+    const size_t count = size_t(rows) * size_t(dim);
+    if (count > capacity) {{
+        if (normalized) cudaFree(normalized);
+        if (mixed) cudaFree(mixed);
+        if (activated) cudaFree(activated);
+        if (cudaMalloc(reinterpret_cast<void**>(&normalized), count * sizeof(float)) != cudaSuccess) return;
+        if (cudaMalloc(reinterpret_cast<void**>(&mixed), count * sizeof(float)) != cudaSuccess) return;
+        if (cudaMalloc(reinterpret_cast<void**>(&activated), count * sizeof(float)) != cudaSuccess) return;
+        capacity = count;
+    }}
+
+    // These stages are data-dependent, so one ordered stream is both clearer
+    // and faster than creating streams that must immediately wait on events.
+    {normalize_name}<<<rows, 256>>>(x, normalized, rows, dim, eps);
+    const dim3 threads(16, 16, 1);
+    const dim3 blocks((dim + 15) / 16, (rows + 15) / 16, 1);
+    transformer_mix<<<blocks, threads>>>(x, normalized, mix, mixed, rows, dim);
+    transformer_activate<<<(count + 255) / 256, 256>>>(mixed, activated, int(count));
+    transformer_output<<<blocks, threads>>>(mixed, activated, ff, out, rows, dim);
+    cudaDeviceSynchronize();
+}}
+'''
+
+
 def model_cuda_code(task_id: str) -> str:
     """Return a readable CUDA reference for supported curriculum levels."""
     spec, declarations, (global_x, global_y, global_z) = cuda_kernel_contract(task_id)
@@ -1291,6 +3197,86 @@ def model_cuda_code(task_id: str) -> str:
     if body is None:
         raise KeyError(f"No CUDA model solution for operation '{spec.operation}'.")
     performance = performance_spec(spec.operation)
+    if spec.operation in {"reduce_sum", "reduce_max", "dot", "count", "monte_carlo", "mse"}:
+        return _reduction_program(
+            declarations, performance.complexity, performance.time_limit_ms, spec.operation
+        )
+    if spec.operation == "histogram":
+        return _histogram_program(
+            declarations, performance.complexity, performance.time_limit_ms
+        )
+    if spec.operation in {"attention", "causal_attention", "sliding_attention"}:
+        return _attention_program(
+            declarations, performance.complexity, performance.time_limit_ms, spec.operation
+        )
+    if spec.operation == "spmv":
+        return _spmv_program(
+            declarations, performance.complexity, performance.time_limit_ms
+        )
+    if spec.operation == "cross_entropy":
+        return _cross_entropy_program(
+            declarations, performance.complexity, performance.time_limit_ms
+        )
+    if spec.operation == "matrix_power":
+        return _matrix_power_program(declarations, performance.complexity, performance.time_limit_ms)
+    if spec.operation == "inclusive_scan":
+        return _scan_program(
+            declarations, performance.complexity, performance.time_limit_ms, exclusive=False
+        )
+    if spec.operation == "exclusive_scan":
+        return _scan_program(
+            declarations, performance.complexity, performance.time_limit_ms, exclusive=True
+        )
+    if spec.operation == "monte_carlo_integral":
+        return _sampled_integral_program(
+            declarations, performance.complexity, performance.time_limit_ms
+        )
+    if spec.operation == "sort":
+        return _signed_radix_program(
+            declarations, performance.complexity, performance.time_limit_ms, topk=False
+        )
+    if spec.operation == "topk":
+        return _signed_radix_program(
+            declarations, performance.complexity, performance.time_limit_ms, topk=True
+        )
+    if spec.operation == "radix_sort":
+        return _radix_sort_program(
+            declarations, performance.complexity, performance.time_limit_ms
+        )
+    if spec.operation == "fft1d":
+        return _fft_program(
+            declarations, performance.complexity, performance.time_limit_ms
+        )
+    if spec.operation == "bfs_grid":
+        return _grid_bfs_program(
+            declarations, performance.complexity, performance.time_limit_ms
+        )
+    if spec.operation == "compact":
+        return _compaction_program(
+            declarations, performance.complexity, performance.time_limit_ms
+        )
+    if spec.operation == "ols":
+        return _ols_program(
+            declarations, performance.complexity, performance.time_limit_ms
+        )
+    if spec.operation == "linear_attention":
+        return _linear_attention_program(declarations, performance.complexity, performance.time_limit_ms)
+    if spec.operation == "apsp":
+        return _apsp_program(declarations, performance.complexity, performance.time_limit_ms)
+    if spec.operation == "dft2d":
+        return _dft2d_program(declarations, performance.complexity, performance.time_limit_ms)
+    if spec.operation == "gpt2_block":
+        return _transformer_block_program(
+            declarations, performance.complexity, performance.time_limit_ms, rms=False
+        )
+    if spec.operation == "llama_block":
+        return _transformer_block_program(
+            declarations, performance.complexity, performance.time_limit_ms, rms=True
+        )
+    if spec.operation in {"matvec", "softmax", "layernorm", "rmsnorm"}:
+        return _row_collective_program(
+            declarations, performance.complexity, performance.time_limit_ms, spec.operation
+        )
     body = body.replace("GX", global_x).replace("GY", global_y).replace("GZ", global_z)
     kernel_source = f'''// Expected total work: {performance.complexity}
 // Native limit: {performance.time_limit_ms:g} ms; five warmed-up attempts, maximum reported.

@@ -19,6 +19,22 @@ class MojoSourceError(ValueError):
     pass
 
 
+def validate_mojo_source(source: str) -> None:
+    """Validate the public host entry point without constraining GPU helpers.
+
+    ``solve`` owns orchestration and may launch any number of GPU functions,
+    with any valid Mojo names.  Requiring one helper literally named
+    ``kernel`` was an artifact of the starter rather than a native contract.
+    """
+
+    if len(source.encode("utf-8")) > 100_000:
+        raise MojoSourceError("Mojo source is limited to 100 KB.")
+    if not re.search(r"(?m)^\s*def\s+solve\s*\(", source):
+        raise MojoSourceError("Define a host launcher named `solve`.")
+    if re.search(r"(?m)^\s*def\s+main\s*\(", source):
+        raise MojoSourceError("KernelForge owns main(); define helpers and solve() only.")
+
+
 def _parameter(declaration: str) -> tuple[str, str, bool, str]:
     pointer = "*" in declaration
     name = declaration.rstrip().split()[-1].lstrip("*")
@@ -30,14 +46,17 @@ def _parameter(declaration: str) -> tuple[str, str, bool, str]:
         return name, "uint32", pointer, "UInt32"
     if "int64" in value_type or "long long" in value_type:
         return name, "int64", pointer, "Int64"
-    return name, "int32", pointer, "Int"
+    return name, "int32", pointer, "Int32" if pointer else "Int"
 
 
 def _literal(value: Any, scalar: str) -> str:
     if scalar == "Float32":
         number = float(value)
         if math.isnan(number): return "Float32.nan"
-        if math.isinf(number): return "Float32.inf" if number > 0 else "-Float32.inf"
+        # These infinities only initialize output buffers before the kernel
+        # overwrites them. MAX 1.0 has finite extrema but no `Float32.inf`.
+        if math.isinf(number):
+            return "Float32.MAX_FINITE" if number > 0 else "Float32.MIN_FINITE"
         return f"Float32({number!r})"
     return f"{scalar}({int(value)})"
 
@@ -46,42 +65,61 @@ def _harness(task_id: str, cases: Sequence[Mapping[str, Any]]) -> str:
     _, declarations, _ = cuda_kernel_contract(task_id)
     parameters = [_parameter(item) for item in declarations]
     lines = ["", "def main() raises:", "    var ctx = DeviceContext()"]
+
+    # Reuse one allocation per contract pointer across all cases. Repeating 30
+    # sets of typed host/device declarations made MAX spend most of the native
+    # timeout compiling the harness rather than the submitted kernel.
+    for name, dtype, pointer, _ in parameters:
+        if not pointer:
+            continue
+        capacity = max(len(case["buffers"][name]) for case in cases)
+        lines.append(
+            f"    var h_{name} = ctx.enqueue_create_host_buffer[DType.{dtype}]({capacity})"
+        )
+        lines.append(
+            f"    var d_{name} = ctx.enqueue_create_buffer[DType.{dtype}]({capacity})"
+        )
+    if any(pointer for _, _, pointer, _ in parameters):
+        lines.append("    ctx.synchronize()")
+
     for case_index, case in enumerate(cases):
         arguments: list[str] = []
         output_names = set(case["expected"])
         for name, dtype, pointer, scalar in parameters:
             if pointer:
                 values = list(case["buffers"][name])
-                host = f"h_{case_index}_{name}"
-                device = f"d_{case_index}_{name}"
-                lines.append(
-                    f"    var {host} = ctx.enqueue_create_host_buffer[DType.{dtype}]({len(values)})"
-                )
-                lines.append(
-                    f"    var {device} = ctx.enqueue_create_buffer[DType.{dtype}]({len(values)})"
-                )
-                lines.append("    ctx.synchronize()")
-                for value_index, value in enumerate(values):
-                    lines.append(f"    {host}[{value_index}] = {_literal(value, scalar)}")
-                lines.append(f"    ctx.enqueue_copy(dst_buf={device}, src_buf={host})")
-                arguments.append(device)
+                if values and all(value == values[0] for value in values):
+                    fill_index = f"fill_{case_index}_{name}"
+                    lines.append(f"    for {fill_index} in range({len(values)}):")
+                    lines.append(
+                        f"        h_{name}[{fill_index}] = {_literal(values[0], scalar)}"
+                    )
+                else:
+                    for value_index, value in enumerate(values):
+                        lines.append(
+                            f"    h_{name}[{value_index}] = {_literal(value, scalar)}"
+                        )
+                lines.append(f"    ctx.enqueue_copy(dst_buf=d_{name}, src_buf=h_{name})")
+                arguments.append(f"d_{name}")
             else:
                 value = case["params"][name]
-                local = f"p_{case_index}_{name}"
-                lines.append(f"    var {local} = {_literal(value, scalar)}")
-                arguments.append(local)
+                arguments.append(_literal(value, scalar))
         lines.append(f"    solve(ctx, {', '.join(arguments)})")
         for name, _, pointer, _ in parameters:
             if pointer and name in output_names:
                 lines.append(
-                    f"    ctx.enqueue_copy(dst_buf=h_{case_index}_{name}, src_buf=d_{case_index}_{name})"
+                    f"    ctx.enqueue_copy(dst_buf=h_{name}, src_buf=d_{name})"
                 )
         lines.append("    ctx.synchronize()")
         for name, expected in case["expected"].items():
-            for value_index in range(len(expected)):
-                lines.append(
-                    f'    print("KFOUT", {case_index}, "{name}", {value_index}, h_{case_index}_{name}[{value_index}])'
-                )
+            # Keep output traversal as a runtime loop. Unrolling every output
+            # element made attention harnesses thousands of lines long and
+            # pushed otherwise small kernels past the native compile timeout.
+            output_index = f"output_{case_index}_{name}"
+            lines.append(f"    for {output_index} in range({len(expected)}):")
+            lines.append(
+                f'        print("KFOUT", {case_index}, "{name}", {output_index}, h_{name}[{output_index}])'
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -103,19 +141,43 @@ def _parse_outputs(stdout: str) -> dict[tuple[int, str], list[Any]]:
     }
 
 
+def _process_text(value: str | bytes | None) -> str:
+    """Normalize subprocess diagnostics, including TimeoutExpired bytes."""
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
+def _failure_phase(stderr: str, *, timed_out: bool = False) -> str:
+    """Give callers a useful phase even though ``mojo file.mojo`` is fused."""
+    if timed_out:
+        return "compile_or_execute_timeout"
+    lowered = stderr.lower()
+    compile_markers = (
+        "failed to run the pass manager",
+        "function instantiation failed",
+        "compilation failed",
+        "ptxas",
+        "parse error",
+        "syntax error",
+        " error:",
+    )
+    return "compilation" if any(marker in lowered for marker in compile_markers) else "execution"
+
+
+def _compiler_output(stdout: str, stderr: str) -> str:
+    diagnostics = "\n".join(part for part in (stdout, stderr) if part).strip()
+    return diagnostics[-12000:]
+
+
 def execute_native_mojo(
     task_id: str,
     source: str,
     cases: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    if len(source.encode("utf-8")) > 100_000:
-        raise MojoSourceError("Mojo source is limited to 100 KB.")
-    if not re.search(r"(?m)^\s*def\s+kernel\s*\(", source):
-        raise MojoSourceError("Define a GPU function named `kernel`.")
-    if not re.search(r"(?m)^\s*def\s+solve\s*\(", source):
-        raise MojoSourceError("Define a host launcher named `solve`.")
-    if re.search(r"(?m)^\s*def\s+main\s*\(", source):
-        raise MojoSourceError("KernelForge owns main(); edit only kernel() and solve().")
+    validate_mojo_source(source)
 
     program = source.rstrip() + "\n" + _harness(task_id, cases)
     started = time.perf_counter()
@@ -131,10 +193,38 @@ def execute_native_mojo(
                 check=False,
             )
         except subprocess.TimeoutExpired as error:
-            return {"success": False, "error": "Mojo compilation or execution timed out.", "traceback": str(error), "passed": 0, "total": len(cases), "tests": []}
+            stdout = _process_text(error.stdout)
+            stderr = _process_text(error.stderr)
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            return {
+                "success": False,
+                "error": "Mojo compilation or execution timed out.",
+                "traceback": str(error),
+                "failure_phase": _failure_phase(stderr, timed_out=True),
+                "compiler_output": _compiler_output(stdout, stderr),
+                "passed": 0,
+                "total": len(cases),
+                "tests": [],
+                "compile_time_ms": elapsed_ms,
+                "stdout": stdout,
+                "stderr": stderr,
+            }
     elapsed_ms = (time.perf_counter() - started) * 1000
     if run.returncode != 0:
-        return {"success": False, "error": "Mojo compilation or execution failed.", "traceback": run.stderr[-12000:], "passed": 0, "total": len(cases), "tests": [], "compile_time_ms": elapsed_ms, "stdout": run.stdout, "stderr": run.stderr}
+        return {
+            "success": False,
+            "error": "Mojo compilation or execution failed.",
+            "traceback": run.stderr[-12000:],
+            "failure_phase": _failure_phase(run.stderr),
+            "compiler_output": _compiler_output(run.stdout, run.stderr),
+            "passed": 0,
+            "total": len(cases),
+            "tests": [],
+            "compile_time_ms": elapsed_ms,
+            "stdout": run.stdout,
+            "stderr": run.stderr,
+            "returncode": run.returncode,
+        }
 
     outputs = _parse_outputs(run.stdout)
     tests: list[dict[str, Any]] = []
@@ -149,4 +239,4 @@ def execute_native_mojo(
     return {"success": passed == len(tests), "passed": passed, "total": len(tests), "tests": tests, "total_time_ms": 0.0, "compile_time_ms": elapsed_ms, "stdout": run.stdout, "stderr": run.stderr}
 
 
-__all__ = ["MojoSourceError", "execute_native_mojo"]
+__all__ = ["MojoSourceError", "execute_native_mojo", "validate_mojo_source"]

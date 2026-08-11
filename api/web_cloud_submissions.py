@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from api.modal_cuda import ModalCudaError, poll_verification, submit_verification
+from api.native_results import native_submission_verdict
 from api.web_submission_store import (
     active_submission_ids,
     cancel_prepared_submission,
@@ -82,13 +83,21 @@ def refresh_submission(submission_id: str, *, user_id: str | None) -> dict[str, 
                     "error": "Modal returned an invalid grading result.",
                 })
             else:
-                verdict = "time_limit_exceeded" if result.get("verdict") == "time_limit_exceeded" else (
-                    "accepted" if result.get("success") else ("wrong_answer" if result.get("tests") else "runtime_error")
+                verdict, authority_error = native_submission_verdict(
+                    result, expected_runtime_id=submission["runtime_id"]
                 )
-                update_submission(submission_id, {
-                    "status": "completed", "verdict": verdict, "completed_at": datetime.now(timezone.utc).isoformat(),
-                    "result_json": result, "error": result.get("error"),
-                })
+                if authority_error:
+                    update_submission(submission_id, {
+                        "status": "failed", "verdict": "system_error",
+                        "completed_at": datetime.now(timezone.utc).isoformat(),
+                        "result_json": result,
+                        "error": f"Modal result could not be authenticated as native: {authority_error}"[:2000],
+                    })
+                else:
+                    update_submission(submission_id, {
+                        "status": "completed", "verdict": verdict, "completed_at": datetime.now(timezone.utc).isoformat(),
+                        "result_json": result, "error": result.get("error"),
+                    })
         elif response["status"] == "queued":
             if _is_stale(submission):
                 update_submission(submission_id, {
