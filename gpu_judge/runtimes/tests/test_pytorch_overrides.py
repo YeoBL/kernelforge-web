@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import torch
 
-from gpu_judge.engine import _SPECS_BY_ID, _make_cases
+from gpu_judge.engine import _SPECS_BY_ID, _make_cases, _relationship_constraints
 from gpu_judge.runtimes.model_solutions import model_solution_for
 from gpu_judge.runtimes.registry import execute_runtime
 
@@ -163,6 +163,9 @@ class PyTorchOverrideTests(unittest.TestCase):
             "int8_matmul", "nearest_point", "segmented_exclusive_scan",
             "sparse_dense_product", "decimal_digit_adder",
             "grouped_query_attention", "multihead_attention",
+            "least_squares_fit", "rotary_pairs", "draft_token_verification",
+            "linear_recurrence", "selective_state_scan", "gae_reverse_scan",
+            "grid_shortest_path", "all_pairs_paths",
         )
         for task_id in tasks:
             with self.subTest(task=task_id):
@@ -170,6 +173,84 @@ class PyTorchOverrideTests(unittest.TestCase):
                     task_id, model_solution_for(task_id, "pytorch"), "pytorch"
                 )
                 self.assertTrue(result["success"], result)
+
+    def test_edge_case_contracts_are_explicit_and_implemented(self) -> None:
+        ols_constraints = " ".join(_relationship_constraints(
+            _SPECS_BY_ID["least_squares_fit"], {"n": 3}
+        ))
+        rope_constraints = " ".join(_relationship_constraints(
+            _SPECS_BY_ID["rotary_pairs"], {"seq": 2, "dim": 3}
+        ))
+        verify_constraints = " ".join(_relationship_constraints(
+            _SPECS_BY_ID["draft_token_verification"], {"n": 3}
+        ))
+        self.assertIn("variance is nonzero", ols_constraints)
+        self.assertIn("dim", rope_constraints)
+        self.assertIn("strictly positive", verify_constraints)
+
+        ols = _solve(
+            "least_squares_fit",
+            {
+                "x": torch.tensor([3.0, 3.0, 3.0]),
+                "y": torch.tensor([1.0, 4.0, 7.0]),
+                "out": torch.zeros(2),
+            },
+            {"n": 3},
+        )["out"]
+        torch.testing.assert_close(ols, torch.tensor([0.0, 4.0]))
+
+        rope_input = torch.tensor([1.0, 2.0, 9.0, 3.0, 4.0, 8.0])
+        rope = _solve(
+            "rotary_pairs",
+            {"x": rope_input, "out": torch.zeros_like(rope_input)},
+            {"seq": 2, "dim": 3},
+        )["out"].reshape(2, 3)
+        self.assertEqual(rope[:, -1].tolist(), [9.0, 8.0])
+
+        verified = _solve(
+            "draft_token_verification",
+            {
+                "draft": torch.tensor([0.0, 0.0, 0.5]),
+                "target": torch.tensor([0.0, 0.2, 0.25]),
+                "uniform": torch.tensor([0.0, 0.9, 0.49]),
+                "out": torch.zeros(3, dtype=torch.int64),
+            },
+            {"n": 3},
+        )["out"]
+        self.assertEqual(verified.tolist(), [0, 1, 1])
+
+    def test_recurrences_use_device_associative_scans(self) -> None:
+        for task_id in (
+            "linear_recurrence", "selective_state_scan", "gae_reverse_scan"
+        ):
+            with self.subTest(task=task_id):
+                source = model_solution_for(task_id, "pytorch")
+                self.assertIn("_higher_order_ops.associative_scan", source)
+                self.assertIn("combine_mode='pointwise'", source)
+                self.assertNotIn("for step in range", source)
+
+        coefficients = torch.tensor([[0.5, 0.0, -0.25, 1.0]])
+        inputs = torch.tensor([[1.0, 2.0, -3.0, 4.0]])
+        result = _solve(
+            "linear_recurrence",
+            {
+                "a": coefficients.reshape(-1),
+                "x": inputs.reshape(-1),
+                "out": torch.zeros(4),
+            },
+            {"batch": 1, "length": 4},
+        )["out"]
+        torch.testing.assert_close(result, torch.tensor([1.0, 2.0, -3.5, 0.5]))
+
+    def test_graph_algorithms_use_captured_device_control_flow(self) -> None:
+        grid = model_solution_for("grid_shortest_path", "pytorch")
+        apsp = model_solution_for("all_pairs_paths", "pytorch")
+        self.assertIn("xp.while_loop", grid)
+        self.assertIn("next_frontier", grid)
+        self.assertNotIn("for _ in range(total)", grid)
+        self.assertIn("xp.while_loop", apsp)
+        self.assertIn("xp.index_select", apsp)
+        self.assertNotIn("for middle in range(n)", apsp)
 
     def test_transformer_constant_rows_ignore_layernorm_reduction_drift(self) -> None:
         case = _make_cases(_SPECS_BY_ID["transformer_residual_block"])[12]

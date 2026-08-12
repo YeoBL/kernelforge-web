@@ -55,13 +55,14 @@ class TritonOrchestrationTests(unittest.TestCase):
         output = [1.0, 2.0]
         buffers = TritonBufferMap(
             {"out": output},
-            lambda reference, name: allocations.append((reference, name)) or [0.0] * len(reference),
+            lambda reference, name, count: allocations.append((reference, name)) or [0.0] * count,
         )
         first = buffers.scratch_like("out")
         second = buffers.scratch_like("out")
         self.assertEqual(first, [0.0, 0.0])
         self.assertEqual(second, [0.0, 0.0])
         self.assertEqual([name for _, name in allocations], ["_scratch_0_out", "_scratch_1_out"])
+        self.assertEqual(buffers.scratch(5, like="out"), [0.0] * 5)
 
     def test_solve_can_launch_multiple_jit_helpers(self) -> None:
         compiled = compile_triton_source(ORCHESTRATED_VECTOR_ADD)

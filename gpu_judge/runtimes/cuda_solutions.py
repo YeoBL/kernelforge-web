@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from textwrap import indent
 
 from .cuda_emulator import cuda_kernel_contract, cuda_solve_code
@@ -1396,26 +1397,63 @@ if (GX < rows) {
 NATIVE_ORCHESTRATED_OPERATIONS = frozenset(
     {
         "apsp",
+        "alibi_attention",
+        "attention_sinks",
+        "batchnorm",
         "dft2d",
+        "decaying_attention",
+        "digit_adder",
+        "fused_residual_rms",
+        "gae",
         "gpt2_block",
+        "gqa",
+        "grpo",
+        "group_norm",
         "inclusive_scan",
         "linear_attention",
+        "linear_recurrence",
         "llama_block",
+        "lora",
         "matrix_power",
         "monte_carlo_integral",
+        "int8_kv_attention",
+        "max_window_sum",
+        "mha",
+        "mhca",
+        "moe_topk",
         "exclusive_scan",
         "fft1d",
         "bfs_grid",
         "compact",
+        "count2d",
+        "count3d",
         "ols",
+        "parallel_merge",
+        "ppo",
+        "segmented_scan",
+        "ssm_scan",
         "sort",
+        "swiglu_mlp",
+        "top_p",
         "topk",
         "radix_sort",
+        "subarray1d",
+        "subarray2d",
+        "subarray3d",
     }
 )
 # Backward-compatible name retained for callers written before native solve
 # orchestration also covered repeated launches of a single helper kernel.
 NATIVE_MULTI_KERNEL_OPERATIONS = NATIVE_ORCHESTRATED_OPERATIONS
+
+_CUDA_COMPLEXITY_OVERRIDES = {
+    "digit_adder": "O(n) work via carry prefix scan",
+    "max_window_sum": "O(n) via prefix sums",
+    "moe_topk": "O(tokens × topk × experts) for repeated selection",
+    "parallel_merge": "O(m + n)",
+    "segmented_scan": "O(n) work via segmented prefix scan",
+    "top_p": "O(n × log n) for stable sorting",
+}
 
 
 def _program_header(complexity: str, time_limit_ms: float, summary: str) -> str:
@@ -1539,6 +1577,80 @@ extern "C" void solve({signature}) {{
 '''
 
 
+def _scalar_reduction_program(
+    declarations: list[str], complexity: str, time_limit_ms: float, operation: str
+) -> str:
+    """Reduce scalar-output counting, ranges, and PPO without atomics."""
+    signature = ", ".join(declarations)
+    arguments = ", ".join(item.rsplit(" ", 1)[-1].replace("*", "") for item in declarations)
+    value_type = "float" if operation == "ppo" else "int"
+    identity = "0.0f" if value_type == "float" else "0"
+    if operation == "count2d":
+        count = "rows * cols"
+        contribution = "x[index] == target ? 1 : 0"
+    elif operation == "count3d":
+        count = "depth * rows * cols"
+        contribution = "x[index] == target ? 1 : 0"
+    elif operation == "subarray1d":
+        count = "end - start"
+        contribution = "x[start + index]"
+    elif operation == "subarray2d":
+        count = "(row1 - row0) * (col1 - col0)"
+        contribution = "x[(row0 + index / (col1 - col0)) * cols + col0 + index % (col1 - col0)]"
+    elif operation == "subarray3d":
+        count = "(z1 - z0) * (row1 - row0) * (col1 - col0)"
+        contribution = "x[((z0 + index / ((row1 - row0) * (col1 - col0))) * rows + row0 + (index / (col1 - col0)) % (row1 - row0)) * cols + col0 + index % (col1 - col0)]"
+    else:
+        count = "n"
+        contribution = "-min(exp(new_logp[index] - old_logp[index]) * advantages[index], min(max(exp(new_logp[index] - old_logp[index]), 1.0f - clip), 1.0f + clip) * advantages[index]) / n"
+    return f'''{_program_header(complexity, time_limit_ms, "Blocks reduce into scratch, then one final block publishes the scalar without a global atomic hot spot.")}
+__global__ void reduce_partials({signature}, {value_type}* partials, int count) {{
+    __shared__ {value_type} partial[256];
+    const int local = int(threadIdx.x);
+    {value_type} aggregate = {identity};
+    for (int index = int(blockIdx.x * blockDim.x + threadIdx.x); index < count; index += int(blockDim.x * gridDim.x)) {{
+        const {value_type} contribution = {contribution};
+        aggregate += contribution;
+    }}
+    partial[local] = aggregate;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {{
+        if (local < stride) partial[local] += partial[local + stride];
+        __syncthreads();
+    }}
+    if (local == 0) partials[blockIdx.x] = partial[0];
+}}
+__global__ void finish_partials(const {value_type}* values, {value_type}* out, int count) {{
+    __shared__ {value_type} partial[256];
+    const int local = int(threadIdx.x);
+    {value_type} aggregate = {identity};
+    for (int index = local; index < count; index += 256) {{
+        const {value_type} contribution = values[index];
+        aggregate += contribution;
+    }}
+    partial[local] = aggregate;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {{
+        if (local < stride) partial[local] += partial[local + stride];
+        __syncthreads();
+    }}
+    if (local == 0) out[0] = partial[0];
+}}
+extern "C" void solve({signature}) {{
+    static {value_type}* partials = nullptr;
+    if (!partials && cudaMalloc(reinterpret_cast<void**>(&partials), 256 * sizeof({value_type})) != cudaSuccess) return;
+    const dim3 threads(256, 1, 1);
+    const int count = {count};
+    const int blocks = min(256, (count + 255) / 256);
+    const dim3 grid(blocks, 1, 1);
+    reduce_partials<<<grid, threads>>>({arguments}, partials, count);
+    const dim3 finish_grid(1, 1, 1);
+    finish_partials<<<finish_grid, threads>>>(partials, out, blocks);
+    cudaDeviceSynchronize();
+}}
+'''
+
+
 def _attention_program(
     declarations: list[str], complexity: str, time_limit_ms: float, operation: str
 ) -> str:
@@ -1608,6 +1720,192 @@ extern "C" void solve({signature}) {{
     kernel<<<blocks, threads>>>({arguments});
     cudaDeviceSynchronize();
 }}
+'''
+
+
+def _score_once_attention_program(
+    declarations: list[str], complexity: str, time_limit_ms: float, operation: str
+) -> str:
+    signature = ", ".join(declarations)
+    args = ", ".join(item.rsplit(" ", 1)[-1].replace("*", "") for item in declarations)
+    if operation in {"mha", "mhca"}:
+        heads, queries, keys = "heads", "queries", "keys"
+        qv = "q[(head * queries + query_index) * dim + feature]"
+        kv = "k[(head * keys + key) * dim + feature]"
+        vv = "v[(head * keys + key) * dim + feature]"
+        oi = "(head * queries + query_index) * dim + feature"
+        allowed, bias = "true", "0.0f"
+    elif operation == "gqa":
+        heads, queries, keys = "heads", "seq", "seq"
+        qv = "q[(head * seq + query_index) * dim + feature]"
+        kv = "k[((head / group) * seq + key) * dim + feature]"
+        vv = "v[((head / group) * seq + key) * dim + feature]"
+        oi = "(head * seq + query_index) * dim + feature"
+        allowed, bias = "true", "0.0f"
+    elif operation == "int8_kv_attention":
+        heads, queries, keys = "1", "1", "seq"
+        qv, kv = "query[feature]", "keys[key * dim + feature] * key_scale"
+        vv, oi, allowed, bias = "values[key * dim + feature] * value_scale", "feature", "true", "0.0f"
+    else:
+        heads, queries, keys = "1", "seq", "seq"
+        qv, kv, vv, oi = "q[query_index * dim + feature]", "k[key * dim + feature]", "v[key * dim + feature]", "query_index * dim + feature"
+        if operation == "attention_sinks":
+            allowed, bias = "key < sink_count || (key <= query_index && key >= query_index - window + 1)", "0.0f"
+        else:
+            allowed = "key <= query_index"
+            scalar = "slope" if operation == "alibi_attention" else "decay"
+            bias = f"-{scalar} * (query_index - key)"
+    return f'''{_program_header(complexity, time_limit_ms, "Each query-key score is produced once, then reused by the softmax/value stage.")}
+__global__ void make_scores({signature}, float* scores) {{
+    __shared__ float partial[256];
+    const int local = int(threadIdx.x), key = int(blockIdx.x), query_index = int(blockIdx.y), head = int(blockIdx.z);
+    const int index = (head * {queries} + query_index) * {keys} + key;
+    if (!({allowed})) {{ if (local == 0) scores[index] = -CUDART_INF_F; return; }}
+    float total = 0.0f;
+    for (int feature = local; feature < dim; feature += 256) total += ({qv}) * ({kv});
+    partial[local] = total; __syncthreads();
+    for (int stride = 128; stride; stride >>= 1) {{ if (local < stride) partial[local] += partial[local + stride]; __syncthreads(); }}
+    if (local == 0) scores[index] = partial[0] * rsqrt(float(dim)) + ({bias});
+}}
+__global__ void apply_scores({signature}, const float* scores) {{
+    __shared__ float partial[256];
+    const int local = int(threadIdx.x), head = int(blockIdx.x), query_index = int(blockIdx.y);
+    const int start = (head * {queries} + query_index) * {keys};
+    float maximum = -CUDART_INF_F;
+    for (int key = local; key < {keys}; key += 256) maximum = max(maximum, scores[start + key]);
+    partial[local] = maximum; __syncthreads();
+    for (int stride = 128; stride; stride >>= 1) {{ if (local < stride) partial[local] = max(partial[local], partial[local + stride]); __syncthreads(); }}
+    maximum = partial[0]; float sum = 0.0f;
+    for (int key = local; key < {keys}; key += 256) sum += exp(scores[start + key] - maximum);
+    partial[local] = sum; __syncthreads();
+    for (int stride = 128; stride; stride >>= 1) {{ if (local < stride) partial[local] += partial[local + stride]; __syncthreads(); }}
+    const float normalizer = partial[0];
+    for (int feature = local; feature < dim; feature += 256) {{
+        float result = 0.0f;
+        for (int key = 0; key < {keys}; ++key) result += exp(scores[start + key] - maximum) * ({vv});
+        out[{oi}] = result / normalizer;
+    }}
+}}
+extern "C" void solve({signature}) {{
+    static float* scores = nullptr; static size_t capacity = 0;
+    const size_t required = size_t({heads}) * {queries} * {keys};
+    if (required > capacity) {{ if (scores) cudaFree(scores); if (cudaMalloc((void**)&scores, required * sizeof(float)) != cudaSuccess) return; capacity = required; }}
+    const dim3 threads(256,1,1), score_grid({keys},{queries},{heads}), output_grid({heads},{queries},1);
+    make_scores<<<score_grid,threads>>>({args},scores); apply_scores<<<output_grid,threads>>>({args},scores); cudaDeviceSynchronize();
+}}
+'''
+
+
+def _cooperative_norm_program(declarations: list[str], complexity: str, time_limit_ms: float, operation: str) -> str:
+    signature = ", ".join(declarations); args = ", ".join(x.rsplit(" ",1)[-1].replace("*","") for x in declarations)
+    if operation == "batchnorm":
+        setup, count, idx, grid = "const int feature=int(blockIdx.x);", "rows", "i*cols+feature", "cols,1,1"
+        load, write = "x[index]", "(x[index]-mean)*scale*gamma[feature]+beta[feature]"
+    elif operation == "fused_residual_rms":
+        setup, count, idx, grid = "const int row=int(blockIdx.x);", "cols", "row*cols+i", "rows,1,1"
+        load, write = "x[index]+residual[index]", "(x[index]+residual[index])*scale"
+    elif operation == "grpo":
+        setup, count, idx, grid = "const int group=int(blockIdx.x);", "width", "group*width+i", "groups,1,1"
+        load, write = "rewards[index]", "-exp(new_logp[index]-old_logp[index])*(rewards[index]-mean)*scale"
+    else:
+        setup = "const int group=int(blockIdx.x), batch_index=int(blockIdx.y), cpg=channels/groups, first=group*cpg;"
+        count, idx, grid = "cpg*spatial", "(batch_index*channels+first+i/spatial)*spatial+i%spatial", "groups,batch,1"
+        load, write = "x[index]", "(x[index]-mean)*scale*gamma[first+i/spatial]+beta[first+i/spatial]"
+    rms = operation == "fused_residual_rms"
+    return f'''{_program_header(complexity,time_limit_ms,"One block cooperatively normalizes each independent group.")}
+__global__ void kernel({signature}) {{
+    __shared__ float part[256]; const int local=int(threadIdx.x); {setup} const int count={count};
+    float sum=0.0f; for(int i=local;i<count;i+=256){{const int index={idx}; const float v={load}; sum += {'v*v' if rms else 'v'};}}
+    part[local]=sum; __syncthreads(); for(int s=128;s;s>>=1){{if(local<s)part[local]+=part[local+s];__syncthreads();}}
+    const float mean={'0.0f' if rms else 'part[0]/count'};
+    {'float variance=0.0f; for(int i=local;i<count;i+=256){const int index='+idx+';const float d=('+load+')-mean;variance+=d*d;} part[local]=variance;__syncthreads();for(int s=128;s;s>>=1){if(local<s)part[local]+=part[local+s];__syncthreads();}' if not rms else ''}
+    const float scale=rsqrt(part[0]/count+eps); for(int i=local;i<count;i+=256){{const int index={idx};out[index]={write};}}
+}}
+extern "C" void solve({signature}){{const dim3 threads(256,1,1),grid({grid});kernel<<<grid,threads>>>({args});cudaDeviceSynchronize();}}
+'''
+
+
+def _factorized_program(declarations: list[str], complexity: str, time_limit_ms: float, operation: str) -> str:
+    signature=", ".join(declarations)
+    if operation == "lora":
+        return f'''{_program_header(complexity,time_limit_ms,"The low-rank projection is computed once per row and reused across outputs.")}
+__global__ void project(const float*x,const float*a,float*p,int batch,int inputs,int rank){{int r=blockIdx.x*blockDim.x+threadIdx.x,row=blockIdx.y*blockDim.y+threadIdx.y;if(row<batch&&r<rank){{float t=0;for(int i=0;i<inputs;++i)t+=x[row*inputs+i]*a[r*inputs+i];p[row*rank+r]=t;}}}}
+__global__ void finish(const float*x,const float*base,const float*b,const float*p,float*out,int batch,int inputs,int outputs,int rank,float alpha){{int o=blockIdx.x*blockDim.x+threadIdx.x,row=blockIdx.y*blockDim.y+threadIdx.y;if(row<batch&&o<outputs){{float t=0,u=0;for(int i=0;i<inputs;++i)t+=x[row*inputs+i]*base[o*inputs+i];for(int r=0;r<rank;++r)u+=p[row*rank+r]*b[o*rank+r];out[row*outputs+o]=t+alpha/rank*u;}}}}
+extern "C" void solve({signature}){{static float*p=nullptr;static size_t cap=0;size_t need=size_t(batch)*rank;if(need>cap){{if(p)cudaFree(p);if(cudaMalloc((void**)&p,need*sizeof(float))!=cudaSuccess)return;cap=need;}}dim3 t(16,16),g1((rank+15)/16,(batch+15)/16),g2((outputs+15)/16,(batch+15)/16);project<<<g1,t>>>(x,a,p,batch,inputs,rank);finish<<<g2,t>>>(x,base,b,p,out,batch,inputs,outputs,rank,alpha);cudaDeviceSynchronize();}}
+'''
+    return f'''{_program_header(complexity,time_limit_ms,"Gate/up projections are materialized once before the down projection.")}
+__global__ void activate(const float*x,const float*gate,const float*up,float*h,int batch,int model,int hidden){{int j=blockIdx.x*blockDim.x+threadIdx.x,row=blockIdx.y*blockDim.y+threadIdx.y;if(row<batch&&j<hidden){{float g=0,u=0;for(int i=0;i<model;++i){{float v=x[row*model+i];g+=v*gate[j*model+i];u+=v*up[j*model+i];}}h[row*hidden+j]=g/(1+exp(-g))*u;}}}}
+__global__ void finish(const float*h,const float*down,float*out,int batch,int model,int hidden){{int o=blockIdx.x*blockDim.x+threadIdx.x,row=blockIdx.y*blockDim.y+threadIdx.y;if(row<batch&&o<model){{float t=0;for(int j=0;j<hidden;++j)t+=h[row*hidden+j]*down[o*hidden+j];out[row*model+o]=t;}}}}
+extern "C" void solve({signature}){{static float*h=nullptr;static size_t cap=0;size_t need=size_t(batch)*hidden;if(need>cap){{if(h)cudaFree(h);if(cudaMalloc((void**)&h,need*sizeof(float))!=cudaSuccess)return;cap=need;}}dim3 t(16,16),g1((hidden+15)/16,(batch+15)/16),g2((model+15)/16,(batch+15)/16);activate<<<g1,t>>>(x,gate,up,h,batch,model,hidden);finish<<<g2,t>>>(h,down,out,batch,model,hidden);cudaDeviceSynchronize();}}
+'''
+
+
+def _recurrent_scan_program(declarations:list[str],complexity:str,time_limit_ms:float,operation:str)->str:
+    signature=", ".join(declarations)
+    if operation=="linear_recurrence":
+        init_a="a[index]"; init_b="x[index]"; reverse="false"
+    elif operation=="ssm_scan":
+        init_a="exp(-delta[index])"; init_b="(1.0f - local_a) * x[index]"; reverse="false"
+    else:
+        init_a="gamma * lam"; init_b="rewards[row * length + step] + gamma * values[row * (length + 1) + step + 1] - values[row * (length + 1) + step]"; reverse="true"
+    return f'''{_program_header(complexity,time_limit_ms,"Affine recurrences use an associative parallel prefix scan within each sequence.")}
+__global__ void kernel({signature}){{
+    __shared__ float aa[1024],bb[1024],next_a[1024],next_b[1024],carry;int row=blockIdx.x,local=threadIdx.x;if(local==0)carry=0.0f;__syncthreads();
+    for(int base=0;base<length;base+=1024){{int logical=base+local,step={'length-1-logical' if reverse=='true' else 'logical'},index=row*length+step;float local_a=logical<length?{init_a}:1.0f;float local_b=logical<length?{init_b}:0.0f;aa[local]=local_a;bb[local]=local_b;__syncthreads();
+      for(int off=1;off<1024;off<<=1){{if(local>=off){{next_a[local]=aa[local]*aa[local-off];next_b[local]=bb[local]+aa[local]*bb[local-off];}}else{{next_a[local]=aa[local];next_b[local]=bb[local];}}__syncthreads();aa[local]=next_a[local];bb[local]=next_b[local];__syncthreads();}}
+      if(logical<length)out[index]=bb[local]+aa[local]*carry;__syncthreads();if(local==min(1023,length-base-1))carry=bb[local]+aa[local]*carry;__syncthreads();
+    }}
+}}
+extern "C" void solve({signature}){{const dim3 threads(1024,1,1),grid(batch,1,1);kernel<<<grid,threads>>>({', '.join(x.rsplit(' ',1)[-1].replace('*','') for x in declarations)});cudaDeviceSynchronize();}}
+'''
+
+
+def _thrust_collective_program(declarations:list[str],complexity:str,time_limit_ms:float,operation:str)->str:
+    signature=", ".join(declarations)
+    header=_program_header(complexity,time_limit_ms,"CUDA Thrust supplies the work-efficient device-wide collective; small kernels adapt the task contract.")
+    if operation=="parallel_merge":
+        body="merge_marker<<<1,1>>>(); thrust::merge(thrust::device, thrust::device_pointer_cast(a), thrust::device_pointer_cast(a+m), thrust::device_pointer_cast(b), thrust::device_pointer_cast(b+n), thrust::device_pointer_cast(out));"
+        helpers="__global__ void merge_marker() {}"
+    elif operation=="segmented_scan":
+        helpers='''__global__ void segment_keys(const int* starts,int* keys,int n){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)keys[i]=starts[i]?1:0;}'''
+        body='''static int* keys=nullptr;static size_t cap=0;if(size_t(n)>cap){if(keys)cudaFree(keys);if(cudaMalloc((void**)&keys,size_t(n)*sizeof(int))!=cudaSuccess)return;cap=n;}segment_keys<<<(n+255)/256,256>>>(starts,keys,n);thrust::inclusive_scan(thrust::device,thrust::device_pointer_cast(keys),thrust::device_pointer_cast(keys+n),thrust::device_pointer_cast(keys));thrust::exclusive_scan_by_key(thrust::device,thrust::device_pointer_cast(keys),thrust::device_pointer_cast(keys+n),thrust::device_pointer_cast(values),thrust::device_pointer_cast(out));'''
+    else:
+        helpers='''__global__ void make_indices(int* indices,int n){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)indices[i]=i;}__global__ void nucleus_finish(const float*sorted,const int*indices,const float*prefix,float*out,int n,float threshold){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n){float before=i?prefix[i-1]:0.0f;out[indices[i]]=before<threshold?sorted[i]:0.0f;}}'''
+        body='''static float* sorted=nullptr;static float* prefix=nullptr;static int* indices=nullptr;static size_t cap=0;if(size_t(n)>cap){if(sorted)cudaFree(sorted);if(prefix)cudaFree(prefix);if(indices)cudaFree(indices);if(cudaMalloc((void**)&sorted,size_t(n)*sizeof(float))!=cudaSuccess)return;if(cudaMalloc((void**)&prefix,size_t(n)*sizeof(float))!=cudaSuccess)return;if(cudaMalloc((void**)&indices,size_t(n)*sizeof(int))!=cudaSuccess)return;cap=n;}cudaMemcpy(sorted,probabilities,size_t(n)*sizeof(float),cudaMemcpyDeviceToDevice);make_indices<<<(n+255)/256,256>>>(indices,n);thrust::stable_sort_by_key(thrust::device,thrust::device_pointer_cast(sorted),thrust::device_pointer_cast(sorted+n),thrust::device_pointer_cast(indices),thrust::greater<float>());thrust::inclusive_scan(thrust::device,thrust::device_pointer_cast(sorted),thrust::device_pointer_cast(sorted+n),thrust::device_pointer_cast(prefix));nucleus_finish<<<(n+255)/256,256>>>(sorted,indices,prefix,out,n,threshold);'''
+    return f'''{header}
+{helpers}
+extern "C" void solve({signature}){{{body}cudaDeviceSynchronize();}}
+'''
+
+
+def _router_program(declarations:list[str],complexity:str,time_limit_ms:float)->str:
+    signature=", ".join(declarations)
+    return f'''{_program_header(complexity,time_limit_ms,"Each token performs top-k repeated selection instead of ranking every expert against every other expert.")}
+__global__ void kernel({signature}){{int token=blockIdx.x*blockDim.x+threadIdx.x;if(token>=tokens)return;int start=token*experts;float highest=-CUDART_INF_F;for(int e=0;e<experts;++e)highest=max(highest,scores[start+e]);float normalizer=0,previous=CUDART_INF_F;int previous_index=-1;for(int rank=0;rank<topk;++rank){{float best=-CUDART_INF_F;int chosen=-1;for(int e=0;e<experts;++e){{float s=scores[start+e];bool after=rank==0||s<previous||(s==previous&&e>previous_index);if(after&&(s>best||(s==best&&(chosen<0||e<chosen)))){{best=s;chosen=e;}}}}indices[token*topk+rank]=chosen;float w=exp(best-highest);weights[token*topk+rank]=w;normalizer+=w;previous=best;previous_index=chosen;}}for(int rank=0;rank<topk;++rank)weights[token*topk+rank]/=normalizer;}}
+extern "C" void solve({signature}){{const dim3 t(128,1,1),g((tokens+127)/128,1,1);kernel<<<g,t>>>(scores,indices,weights,tokens,experts,topk);cudaDeviceSynchronize();}}
+'''
+
+
+def _digit_adder_program(declarations:list[str],complexity:str,time_limit_ms:float)->str:
+    signature=", ".join(declarations)
+    return f'''{_program_header(complexity,time_limit_ms,"Carry generate/propagate pairs form an associative parallel prefix scan.")}
+__global__ void kernel({signature}){{
+    __shared__ int generate[1024],propagate[1024],next_g[1024],next_p[1024],carry;int local=threadIdx.x;if(local==0)carry=0;__syncthreads();
+    for(int base=0;base<n;base+=1024){{int i=base+local,s=i<n?a[i]+b[i]:0;generate[local]=i<n&&s>=10;propagate[local]=i<n&&s==9;__syncthreads();
+      for(int off=1;off<1024;off<<=1){{if(local>=off){{next_g[local]=generate[local]||(propagate[local]&&generate[local-off]);next_p[local]=propagate[local]&&propagate[local-off];}}else{{next_g[local]=generate[local];next_p[local]=propagate[local];}}__syncthreads();generate[local]=next_g[local];propagate[local]=next_p[local];__syncthreads();}}
+      if(i<n){{int carry_in=local==0?carry:(generate[local-1]||(propagate[local-1]&&carry));out[i]=(s+carry_in)%10;}}__syncthreads();if(local==min(1023,n-base-1))carry=generate[local]||(propagate[local]&&carry);__syncthreads();
+    }}if(local==0)out[n]=carry;
+}}
+extern "C" void solve({signature}){{const dim3 t(1024,1,1),g(1,1,1);kernel<<<g,t>>>(a,b,out,n);cudaDeviceSynchronize();}}
+'''
+
+
+def _max_window_program(declarations:list[str],complexity:str,time_limit_ms:float)->str:
+    signature=", ".join(declarations)
+    return f'''{_program_header(complexity,time_limit_ms,"A prefix sum makes every window total O(1), followed by a parallel maximum reduction.")}
+__global__ void windows(const int*prefix,float*sums,int n,int width){{int i=blockIdx.x*blockDim.x+threadIdx.x;if(i+width<=n)sums[i]=prefix[i+width-1]-(i?prefix[i-1]:0);}}
+__global__ void maximum(const float*sums,float*out,int count){{__shared__ float p[256];int local=threadIdx.x;float v=-CUDART_INF_F;for(int i=local;i<count;i+=256)v=max(v,sums[i]);p[local]=v;__syncthreads();for(int s=128;s;s>>=1){{if(local<s)p[local]=max(p[local],p[local+s]);__syncthreads();}}if(local==0)out[0]=p[0];}}
+extern "C" void solve({signature}){{static int*prefix=nullptr;static float*sums=nullptr;static size_t cap=0;if(size_t(n)>cap){{if(prefix)cudaFree(prefix);if(sums)cudaFree(sums);if(cudaMalloc((void**)&prefix,size_t(n)*sizeof(int))!=cudaSuccess)return;if(cudaMalloc((void**)&sums,size_t(n)*sizeof(float))!=cudaSuccess)return;cap=n;}}thrust::inclusive_scan(thrust::device,thrust::device_pointer_cast(x),thrust::device_pointer_cast(x+n),thrust::device_pointer_cast(prefix));int count=n-width+1;windows<<<(count+255)/256,256>>>(prefix,sums,n,width);maximum<<<1,256>>>(sums,out,count);cudaDeviceSynchronize();}}
 '''
 
 
@@ -3197,6 +3495,10 @@ def model_cuda_code(task_id: str) -> str:
     if body is None:
         raise KeyError(f"No CUDA model solution for operation '{spec.operation}'.")
     performance = performance_spec(spec.operation)
+    performance = replace(
+        performance,
+        complexity=_CUDA_COMPLEXITY_OVERRIDES.get(spec.operation, performance.complexity),
+    )
     if spec.operation in {"reduce_sum", "reduce_max", "dot", "count", "monte_carlo", "mse"}:
         return _reduction_program(
             declarations, performance.complexity, performance.time_limit_ms, spec.operation
@@ -3205,10 +3507,34 @@ def model_cuda_code(task_id: str) -> str:
         return _histogram_program(
             declarations, performance.complexity, performance.time_limit_ms
         )
+    if spec.operation in {"count2d", "count3d", "subarray1d", "subarray2d", "subarray3d", "ppo"}:
+        return _scalar_reduction_program(
+            declarations, performance.complexity, performance.time_limit_ms, spec.operation
+        )
+    if spec.operation == "max_window_sum":
+        return _max_window_program(declarations, performance.complexity, performance.time_limit_ms)
     if spec.operation in {"attention", "causal_attention", "sliding_attention"}:
         return _attention_program(
             declarations, performance.complexity, performance.time_limit_ms, spec.operation
         )
+    if spec.operation in {"alibi_attention", "attention_sinks", "decaying_attention", "gqa", "int8_kv_attention", "mha", "mhca"}:
+        return _score_once_attention_program(
+            declarations, performance.complexity, performance.time_limit_ms, spec.operation
+        )
+    if spec.operation in {"batchnorm", "fused_residual_rms", "grpo", "group_norm"}:
+        return _cooperative_norm_program(
+            declarations, performance.complexity, performance.time_limit_ms, spec.operation
+        )
+    if spec.operation in {"lora", "swiglu_mlp"}:
+        return _factorized_program(declarations, performance.complexity, performance.time_limit_ms, spec.operation)
+    if spec.operation in {"linear_recurrence", "ssm_scan", "gae"}:
+        return _recurrent_scan_program(declarations, performance.complexity, performance.time_limit_ms, spec.operation)
+    if spec.operation in {"parallel_merge", "segmented_scan", "top_p"}:
+        return _thrust_collective_program(declarations, performance.complexity, performance.time_limit_ms, spec.operation)
+    if spec.operation == "moe_topk":
+        return _router_program(declarations, performance.complexity, performance.time_limit_ms)
+    if spec.operation == "digit_adder":
+        return _digit_adder_program(declarations, performance.complexity, performance.time_limit_ms)
     if spec.operation == "spmv":
         return _spmv_program(
             declarations, performance.complexity, performance.time_limit_ms

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import contextlib
+import io
+import sys
 import unittest
 from unittest import mock
 
 from scripts import verify_modal_cuda_solutions as verifier
 
 
-def _native_result(runtime_id: str = "triton") -> dict:
+def _native_result(runtime_id: str = "triton", runner_sha256: str = "runner-v1") -> dict:
     return {
         "success": True,
         "passed": verifier.EXPECTED_CASES,
@@ -24,6 +27,7 @@ def _native_result(runtime_id: str = "triton") -> dict:
             "provider": "modal",
             "runtime_id": runtime_id,
             "device": "NVIDIA T4",
+            "runner_sha256": runner_sha256,
         },
     }
 
@@ -99,6 +103,64 @@ class ModelSolutionAuditTests(unittest.TestCase):
     def test_empty_audit_is_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "No model solutions"):
             verifier.audit([], concurrency=1, sanitizer_mode="basic")
+
+    def test_native_audit_concurrency_is_hard_capped_at_ten(self) -> None:
+        self.assertEqual(verifier.validated_concurrency(10), 10)
+        for value in (0, 11):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "between 1 and 10"):
+                    verifier.validated_concurrency(value)
+                with self.assertRaisesRegex(ValueError, "between 1 and 10"):
+                    verifier.audit([], concurrency=value, sanitizer_mode="basic")
+
+    def test_stabilized_audit_rejects_a_different_deployed_runner(self) -> None:
+        task = {
+            "task_id": "vector_add",
+            "task_title": "Vector add",
+            "difficulty": "Easy",
+            "runtime_id": "triton",
+            "source": "def solve(): pass",
+            "source_sha256": "source-v1",
+            "algorithm_claim": verifier.provisional_claim(
+                "vector_add", "triton", "O(n)", reference_kind="certification_candidate"
+            ).__dict__,
+            "calibration_candidate": True,
+            "expected_runner_sha256": "frozen-runner",
+        }
+        with (
+            mock.patch.object(
+                verifier,
+                "submit_verification",
+                return_value={"job_id": "job-1"},
+            ),
+            mock.patch.object(
+                verifier,
+                "poll_verification",
+                return_value={"status": "completed", "result": _native_result("triton", "other-runner")},
+            ),
+            mock.patch.object(verifier, "save_batch"),
+        ):
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = verifier.audit([task], concurrency=1, sanitizer_mode="basic")
+        self.assertEqual(result["failed"], 1)
+        self.assertIn("runner hash", result["runs"][0]["error"])
+
+    def test_must_rewrite_audit_rejects_partial_runtime_selection(self) -> None:
+        with mock.patch.object(
+            sys,
+            "argv",
+            [
+                "verify_modal_cuda_solutions.py",
+                "--must-rewrite-manifest",
+                "stable.json",
+                "--runtime",
+                "cuda",
+            ],
+        ):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    verifier.main()
+        self.assertEqual(raised.exception.code, 2)
 
 
 if __name__ == "__main__":

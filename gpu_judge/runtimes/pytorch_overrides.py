@@ -32,6 +32,9 @@ _BODIES: dict[str, str] = {
     "logistic": "out = xp.sigmoid(x.reshape(rows, cols) @ weight + bias)",
     "fp16_batched_matmul": "out = (a.float().reshape(batch, m, k) @ b.float().reshape(batch, k, n)).reshape(-1)",
     "fp16_dot": "out = xp.dot(a.float(), b.float()).reshape(1)",
+    # A constant predictor is the deterministic least-squares solution when x
+    # has zero variance: slope 0 and intercept mean(y).
+    "ols": "mean_x, mean_y = x.mean(), y.mean()\ncentered_x = x - mean_x\ndenominator = xp.dot(centered_x, centered_x)\nnumerator = xp.dot(centered_x, y - mean_y)\nslope = xp.where(denominator != 0, numerator / denominator, xp.zeros_like(denominator))\nout = xp.stack((slope, mean_y - slope * mean_x))",
     "dpo": "margin = (chosen - rejected) - (ref_chosen - ref_rejected)\nout = xp.nn.functional.softplus(-beta * margin)",
     # ATen's public guards allow 8-wide k/n, but cuBLASLt on the native T4
     # rejects some otherwise-valid tiny shapes (for example 24x8 @ 8x8).
@@ -67,6 +70,11 @@ out = (accumulator.float() * scale_a * scale_b).reshape(-1)""",
     # Decode adjacent nibbles directly; a k*n int64 gather-index tensor is much
     # larger than the packed input and is unnecessary.
     "int4_matmul": "low = packed & 15\nhigh = (packed >> 4) & 15\nnibbles = xp.stack((low, high), dim=1).reshape(-1)[:k * n]\nweights = xp.where(nibbles >= 8, nibbles - 16, nibbles).to(activations.dtype).reshape(k, n)\nout = (activations.reshape(m, k) @ weights * scale).reshape(-1)",
+    # Rotate complete adjacent pairs and preserve a possible unpaired tail.
+    "rope": "matrix = x.reshape(seq, dim)\npaired_dim = dim - dim % 2\npairs = matrix[:, :paired_dim].reshape(seq, paired_dim // 2, 2)\nposition = xp.arange(seq, device=x.device)[:, None]\nfeature = xp.arange(paired_dim // 2, device=x.device)[None, :]\nangle = position / (10000 ** (2 * feature / dim))\ncosine, sine = xp.cos(angle), xp.sin(angle)\nleft = pairs[:, :, 0] * cosine - pairs[:, :, 1] * sine\nright = pairs[:, :, 0] * sine + pairs[:, :, 1] * cosine\nrotated = xp.stack((left, right), dim=-1).reshape(seq, paired_dim)\nout = xp.cat((rotated, matrix[:, paired_dim:]), dim=1).reshape(-1)",
+    # A zero-probability draft token is accepted only when the target assigns
+    # it positive mass; 0/0 has zero acceptance rather than producing NaN.
+    "speculative_verify": "positive_draft = draft > 0\nsafe_draft = xp.where(positive_draft, draft, xp.ones_like(draft))\nregular_ratio = xp.minimum(xp.ones_like(draft), target / safe_draft)\nzero_draft_ratio = (target > 0).to(draft.dtype)\nacceptance = xp.where(positive_draft, regular_ratio, zero_draft_ratio)\nout = (uniform < acceptance).to(out.dtype)",
 }
 
 
@@ -145,6 +153,89 @@ out = (mixed + xp.nn.functional.linear(activated, ff.reshape(dim, dim))).reshape
 
 def pytorch_body(operation: str) -> str | None:
     """Return a reviewed PyTorch body, or ``None`` for the shared fallback."""
+    if operation == "linear_recurrence":
+        return """coefficients = a.reshape(batch, length)
+inputs = x.reshape(batch, length)
+def compose(left, right):
+    left_scale, left_bias = left
+    right_scale, right_bias = right
+    return right_scale * left_scale, right_scale * left_bias + right_bias
+# Prefix composition of affine maps gives every recurrent state with linear
+# work and logarithmic CUDA depth instead of one host launch per time step.
+_, sequence = xp._higher_order_ops.associative_scan(
+    compose,
+    (coefficients, inputs),
+    dim=1,
+    combine_mode='pointwise' if inputs.is_cuda else 'generic',
+)
+out = sequence.reshape(-1)"""
+    if operation == "ssm_scan":
+        return """inputs = x.reshape(batch, length)
+transition = xp.exp(-delta.reshape(batch, length))
+bias = (1 - transition) * inputs
+def compose(left, right):
+    left_scale, left_bias = left
+    right_scale, right_bias = right
+    return right_scale * left_scale, right_scale * left_bias + right_bias
+_, sequence = xp._higher_order_ops.associative_scan(
+    compose,
+    (transition, bias),
+    dim=1,
+    combine_mode='pointwise' if inputs.is_cuda else 'generic',
+)
+out = sequence.reshape(-1)"""
+    if operation == "gae":
+        return """reward_matrix = rewards.reshape(batch, length)
+value_matrix = values.reshape(batch, length + 1)
+delta_value = reward_matrix + gamma * value_matrix[:, 1:] - value_matrix[:, :-1]
+decay = xp.full_like(delta_value, gamma * lam)
+def compose(left, right):
+    left_scale, left_bias = left
+    right_scale, right_bias = right
+    return right_scale * left_scale, right_scale * left_bias + right_bias
+_, sequence = xp._higher_order_ops.associative_scan(
+    compose,
+    (decay, delta_value),
+    dim=1,
+    reverse=True,
+    combine_mode='pointwise' if delta_value.is_cuda else 'generic',
+)
+out = sequence.reshape(-1)"""
+    if operation == "bfs_grid":
+        return """open_cells = grid.reshape(rows, cols) == 0
+frontier = (xp.arange(rows * cols, device=grid.device) == source).reshape(rows, cols)
+distances = xp.full((rows, cols), infinity, device=grid.device, dtype=grid.dtype)
+distances = xp.where(frontier, xp.zeros_like(distances), distances)
+level = xp.zeros((), device=grid.device, dtype=grid.dtype)
+def has_frontier(frontier, distances, level):
+    return frontier.any()
+def expand_frontier(frontier, distances, level):
+    padded = xp.nn.functional.pad(frontier, (1, 1, 1, 1))
+    neighbors = padded[:-2, 1:-1] | padded[2:, 1:-1] | padded[1:-1, :-2] | padded[1:-1, 2:]
+    next_frontier = neighbors & open_cells & (distances == infinity)
+    next_level = level + 1
+    next_distances = xp.where(next_frontier, next_level, distances)
+    return next_frontier, next_distances, next_level
+# torch.while_loop captures the wavefront on device; Python does not dispatch
+# one full-grid relaxation for every possible vertex.
+_, distances, _ = xp.while_loop(
+    has_frontier, expand_frontier, (frontier, distances, level)
+)
+distances = distances.reshape(-1)"""
+    if operation == "apsp":
+        return """matrix = weights.reshape(n, n)
+middle = xp.zeros((), device=weights.device, dtype=xp.int64)
+def has_intermediate(middle, matrix):
+    return middle < n
+def relax_intermediate(middle, matrix):
+    index = middle.reshape(1)
+    column = xp.index_select(matrix, 1, index)
+    row = xp.index_select(matrix, 0, index)
+    return middle + 1, xp.minimum(matrix, column + row)
+# The n Floyd-Warshall dependencies remain, but their orchestration is compiled
+# into device control flow rather than n Python-triggered CUDA launches.
+_, matrix = xp.while_loop(has_intermediate, relax_intermediate, (middle, matrix))
+out = matrix.reshape(-1)"""
     if operation == "iterated_hash":
         return """modulus = 1 << 32
 result_multiplier, result_increment = 1, 0

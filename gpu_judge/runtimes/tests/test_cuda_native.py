@@ -29,6 +29,8 @@ class NativeCudaHarnessTests(unittest.TestCase):
         unit = build_native_translation_unit(source, cases, "row_softmax")
         self.assertIn("#include <math_constants.h>", unit)
         self.assertIn("CUDART_INF_F", unit)
+        self.assertIn("#include <thrust/scan.h>", unit)
+        self.assertIn("#include <thrust/sort.h>", unit)
 
     def test_builds_real_cuda_harness_for_curriculum_starter(self):
         cases = _make_cases(_SPECS_BY_ID["vector_add"])

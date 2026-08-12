@@ -15,7 +15,8 @@ compiled kernel uses familiar launch syntax::
 For operations that need multiple launches, define the host entry point
 ``solve(buffers, params)``.  It receives the task's mutable buffers and scalar
 parameters, launches one or more JIT helpers, and returns ``None``. Temporary
-device storage is available through ``buffers.scratch_like("buffer_name")``.
+device storage is available through ``buffers.scratch_like("buffer_name")`` or
+``buffers.scratch(element_count, like="buffer_name")``.
 Modules without ``solve`` retain the legacy single-kernel auto-launch contract.
 
 Supported ``tl`` operations are intentionally focused on beginner and
@@ -46,7 +47,7 @@ class TritonBufferMap(dict[str, Any]):
     def __init__(
         self,
         buffers: Mapping[str, Any],
-        scratch_factory: Callable[[Any, str], Any],
+        scratch_factory: Callable[[Any, str, int], Any],
     ) -> None:
         super().__init__(buffers)
         self._scratch_factory = scratch_factory
@@ -58,7 +59,18 @@ class TritonBufferMap(dict[str, Any]):
             raise TritonCompatibilityError(f"Unknown buffer {name!r} for scratch allocation")
         scratch_name = f"_scratch_{self._scratch_count}_{name}"
         self._scratch_count += 1
-        return self._scratch_factory(self[name], scratch_name)
+        return self._scratch_factory(self[name], scratch_name, len(self[name]))
+
+    def scratch(self, count: int, like: str) -> Any:
+        """Allocate a flat temporary using a named buffer's dtype and device."""
+        if like not in self:
+            raise TritonCompatibilityError(f"Unknown buffer {like!r} for scratch allocation")
+        count = int(count)
+        if count < 0:
+            raise TritonCompatibilityError("Scratch element count must be non-negative")
+        scratch_name = f"_scratch_{self._scratch_count}_{like}"
+        self._scratch_count += 1
+        return self._scratch_factory(self[like], scratch_name, count)
 
 
 class Vector:
@@ -288,6 +300,31 @@ def _atomic_min(pointer: Pointer, value: Any, mask: Any = None, **_: Any) -> Any
     return old
 
 
+def _atomic_add(pointer: Pointer, value: Any, mask: Any = None, **_: Any) -> Any:
+    if not isinstance(pointer, Pointer):
+        raise TritonCompatibilityError("tl.atomic_add expects a pointer argument")
+    vector_argument = next(
+        (item for item in (pointer.offset, value, mask) if isinstance(item, Vector)),
+        None,
+    )
+    if vector_argument is not None:
+        lane_count = len(vector_argument)
+        offsets = _lanes(pointer.offset, lane_count)
+        values = _lanes(value, lane_count)
+        masks = _lanes(True if mask is None else mask, lane_count)
+        previous = []
+        for index, item, valid in zip(offsets, values, masks):
+            old = _read(pointer, int(index))
+            previous.append(old)
+            if valid:
+                _write(pointer, int(index), old + item)
+        return Vector(previous)
+    old = _read(pointer, int(pointer.offset))
+    if mask is None or bool(mask):
+        _write(pointer, int(pointer.offset), old + value)
+    return old
+
+
 def _dot(left: Any, right: Any, **_: Any) -> Any:
     if isinstance(left, Vector) and isinstance(right, Vector):
         return sum(a * b for a, b in zip(left, right))
@@ -356,6 +393,7 @@ def _make_tl_module() -> types.ModuleType:
     tl.argmax = _argmax
     tl.associative_scan = _associative_scan
     tl.atomic_min = _atomic_min
+    tl.atomic_add = _atomic_add
     tl.dot = _dot
     tl.full = lambda shape, value, **_: Vector(value for _ in range(_shape_size(shape)))
     tl.zeros = lambda shape, dtype=None, **_: Vector(0.0 for _ in range(_shape_size(shape)))

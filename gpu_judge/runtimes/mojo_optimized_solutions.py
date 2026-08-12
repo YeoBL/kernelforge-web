@@ -28,7 +28,6 @@ MOJO_TEACHING_REFERENCE_TASKS = frozenset(
         "expert_router",
         "dense_attention",
         "causal_attention",
-        "sliding_attention",
         "alibi_attention",
         "decayed_causal_attention",
         "sink_augmented_attention",
@@ -36,7 +35,6 @@ MOJO_TEACHING_REFERENCE_TASKS = frozenset(
         "multihead_attention",
         "multihead_cross_attention",
         "quantized_cache_attention",
-        "kernelized_attention",
         "integer_matrix_power",
         "all_pairs_paths",
         "swiglu_mlp",
@@ -46,12 +44,9 @@ MOJO_TEACHING_REFERENCE_TASKS = frozenset(
         "fixed_window_max_sum",
         "flocking_step",
         "gae_reverse_scan",
-        "fft1d",
-        "dft2d",
         "decimal_digit_adder",
         # Native scalar-generator tasks that remain intentionally sequential.
         "bfs_edge_relaxation",
-        "grid_shortest_path",
         "linear_recurrence",
         "selective_state_scan",
     }
@@ -377,6 +372,105 @@ def solve({solve_signature}) raises:
 '''
 
 
+def _radix_order_source(task_id: str, *, signed: bool, top_k: bool = False) -> str:
+    """Stable 32-bit radix ordering with one prefix/scatter pipeline per bit."""
+    _, solve_signature, _ = _contract(task_id)
+    scalar = "Int32" if signed else "UInt32"
+    dtype = "int32" if signed else "uint32"
+    sign_flip = (
+        "        key = key ^ UInt32(2147483648)\n" if signed else ""
+    )
+    key_load = (
+        "        var key = bitcast[DType.uint32](source[index])\n"
+        if signed
+        else "        var key = source[index]\n"
+    )
+    output_stage = (
+        '''def emit_topk(sorted_values: UnsafePointer[mut=True, Int32, MutAnyOrigin], output: UnsafePointer[mut=True, Int32, MutAnyOrigin], n: Int, k: Int):
+    var index = Int(block_idx.x) * BLOCK_SIZE + Int(thread_idx.x)
+    if index < k:
+        output[index] = sorted_values[n - 1 - index]
+'''
+        if top_k
+        else f'''def emit_ordered(sorted_values: UnsafePointer[mut=True, {scalar}, MutAnyOrigin], output: UnsafePointer[mut=True, {scalar}, MutAnyOrigin], n: Int):
+    var index = Int(block_idx.x) * BLOCK_SIZE + Int(thread_idx.x)
+    if index < n:
+        output[index] = sorted_values[index]
+'''
+    )
+    final_launch = (
+        "    ctx.enqueue_function[emit_topk](scratch_b, output, n, k, grid_dim=((k + BLOCK_SIZE - 1) // BLOCK_SIZE, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))"
+        if top_k
+        else "    ctx.enqueue_function[emit_ordered](scratch_b, output, n, grid_dim=(num_blocks, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))"
+    )
+    input_name = "x"
+    return f'''from std.gpu import block_idx, thread_idx
+from std.gpu.host import DeviceContext, DeviceBuffer
+from std.gpu.primitives import block
+from std.memory import UnsafePointer, bitcast
+
+comptime BLOCK_SIZE = {BLOCK_SIZE}
+
+def classify(source: UnsafePointer[mut=True, {scalar}, MutAnyOrigin], flags: UnsafePointer[mut=True, Int32, MutAnyOrigin], prefixes: UnsafePointer[mut=True, Int32, MutAnyOrigin], block_zeros: UnsafePointer[mut=True, Int32, MutAnyOrigin], n: Int, bit_index: Int):
+    var lane = Int(thread_idx.x)
+    var index = Int(block_idx.x) * BLOCK_SIZE + lane
+    var is_zero = Int32(0)
+    if index < n:
+{key_load}{sign_flip}        is_zero = Int32(1) if (key & UInt32(Int(1) << bit_index)) == UInt32(0) else Int32(0)
+        flags[index] = is_zero
+    var inclusive = block.prefix_sum[block_size=BLOCK_SIZE](is_zero)
+    if index < n:
+        prefixes[index] = inclusive - is_zero
+    if lane == BLOCK_SIZE - 1:
+        block_zeros[Int(block_idx.x)] = inclusive
+
+def scan_block_counts(block_zeros: UnsafePointer[mut=True, Int32, MutAnyOrigin], block_offsets: UnsafePointer[mut=True, Int32, MutAnyOrigin], total_zeros: UnsafePointer[mut=True, Int32, MutAnyOrigin], num_blocks: Int):
+    if Int(thread_idx.x) == 0:
+        var running = Int32(0)
+        for block_index in range(num_blocks):
+            block_offsets[block_index] = running
+            running += block_zeros[block_index]
+        total_zeros[0] = running
+
+def kernel(source: UnsafePointer[mut=True, {scalar}, MutAnyOrigin], destination: UnsafePointer[mut=True, {scalar}, MutAnyOrigin], flags: UnsafePointer[mut=True, Int32, MutAnyOrigin], prefixes: UnsafePointer[mut=True, Int32, MutAnyOrigin], block_offsets: UnsafePointer[mut=True, Int32, MutAnyOrigin], total_zeros: UnsafePointer[mut=True, Int32, MutAnyOrigin], n: Int):
+    # Scatter the zero-bit partition before the one-bit partition, preserving
+    # input order inside each partition so later bit passes remain stable.
+    var index = Int(block_idx.x) * BLOCK_SIZE + Int(thread_idx.x)
+    if index < n:
+        var zeros_before = block_offsets[Int(block_idx.x)] + prefixes[index]
+        var destination_index = Int(zeros_before)
+        if flags[index] == Int32(0):
+            destination_index = Int(total_zeros[0]) + index - Int(zeros_before)
+        destination[destination_index] = source[index]
+
+{output_stage}
+def solve({solve_signature}) raises:
+    var num_blocks = (n + BLOCK_SIZE - 1) // BLOCK_SIZE
+    var scratch_a = ctx.enqueue_create_buffer[DType.{dtype}](n)
+    var scratch_b = ctx.enqueue_create_buffer[DType.{dtype}](n)
+    var flags = ctx.enqueue_create_buffer[DType.int32](n)
+    var prefixes = ctx.enqueue_create_buffer[DType.int32](n)
+    var block_zeros = ctx.enqueue_create_buffer[DType.int32](num_blocks)
+    var block_offsets = ctx.enqueue_create_buffer[DType.int32](num_blocks)
+    var total_zeros = ctx.enqueue_create_buffer[DType.int32](1)
+
+    ctx.enqueue_function[classify]({input_name}, flags, prefixes, block_zeros, n, 0, grid_dim=(num_blocks, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))
+    ctx.enqueue_function[scan_block_counts](block_zeros, block_offsets, total_zeros, num_blocks, grid_dim=(1, 1, 1), block_dim=(1, 1, 1))
+    ctx.enqueue_function[kernel]({input_name}, scratch_a, flags, prefixes, block_offsets, total_zeros, n, grid_dim=(num_blocks, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))
+    for bit_index in range(1, 32):
+        if bit_index % 2 == 1:
+            ctx.enqueue_function[classify](scratch_a, flags, prefixes, block_zeros, n, bit_index, grid_dim=(num_blocks, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))
+            ctx.enqueue_function[scan_block_counts](block_zeros, block_offsets, total_zeros, num_blocks, grid_dim=(1, 1, 1), block_dim=(1, 1, 1))
+            ctx.enqueue_function[kernel](scratch_a, scratch_b, flags, prefixes, block_offsets, total_zeros, n, grid_dim=(num_blocks, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))
+        else:
+            ctx.enqueue_function[classify](scratch_b, flags, prefixes, block_zeros, n, bit_index, grid_dim=(num_blocks, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))
+            ctx.enqueue_function[scan_block_counts](block_zeros, block_offsets, total_zeros, num_blocks, grid_dim=(1, 1, 1), block_dim=(1, 1, 1))
+            ctx.enqueue_function[kernel](scratch_b, scratch_a, flags, prefixes, block_offsets, total_zeros, n, grid_dim=(num_blocks, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))
+{final_launch}
+    ctx.synchronize()
+'''
+
+
 def _native_failure_family_sources() -> dict[str, str]:
     """Authored replacements for constructs rejected by the native MAX toolchain."""
     values: dict[str, str] = {}
@@ -632,6 +726,27 @@ def solve({solve_signature}) raises:
 def _simple_native_sources() -> dict[str, str]:
     """Container-free kernels for independent or modest serial-per-item work."""
     values: dict[str, str] = {}
+    values["merge_sorted_buffers"] = _parallel_source(
+        "merge_sorted_buffers",
+        work="m + n",
+        body='''    if global_index < m + n:
+        # Merge-path finds the stable A/B partition on this output diagonal.
+        var low = max(0, global_index - n)
+        var high = min(global_index, m)
+        while low < high:
+            var a_count = (low + high) // 2
+            var b_count = global_index - a_count
+            if b_count > 0 and a_count < m and b[b_count - 1] >= a[a_count]:
+                low = a_count + 1
+            else:
+                high = a_count
+        var a_count = low
+        var b_count = global_index - a_count
+        if a_count < m and (b_count >= n or a[a_count] <= b[b_count]):
+            output[global_index] = a[a_count]
+        else:
+            output[global_index] = b[b_count]''',
+    )
     values["max_pool2d"] = _parallel_source(
         "max_pool2d",
         work="out_rows * out_cols",
@@ -1028,35 +1143,100 @@ from std.memory import UnsafePointer
 
 comptime BLOCK_SIZE = {BLOCK_SIZE}
 
-def compute_scores({kernel_signature}, scores: UnsafePointer[mut=True, Float32, MutAnyOrigin]):
+def build_statistics({kernel_signature}, statistics: UnsafePointer[mut=True, Float32, MutAnyOrigin]):
     var index = Int(block_idx.x) * BLOCK_SIZE + Int(thread_idx.x)
-    if index < seq * seq:
-        var query_index = index // seq
-        var key_index = index % seq
-        var score = Float32(0.0)
-        for d in range(dim):
-            var query_feature = max(q[query_index * dim + d], Float32(0.0)) + Float32(1.0)
-            var key_feature = max(k[key_index * dim + d], Float32(0.0)) + Float32(1.0)
-            score += query_feature * key_feature
-        scores[index] = score
+    var stride = value_dim + 1
+    if index < dim * stride:
+        var feature = index // stride
+        var slot = index % stride
+        var total = Float32(0.0)
+        for key_index in range(seq):
+            var key_feature = max(k[key_index * dim + feature], Float32(0.0)) + Float32(1.0)
+            if slot == 0:
+                total += key_feature
+            else:
+                total += key_feature * v[key_index * value_dim + slot - 1]
+        statistics[index] = total
+
+def kernel({kernel_signature}, statistics: UnsafePointer[mut=True, Float32, MutAnyOrigin]):
+    var index = Int(block_idx.x) * BLOCK_SIZE + Int(thread_idx.x)
+    if index < seq * value_dim:
+        var query_index = index // value_dim
+        var value_feature = index % value_dim
+        var denominator = Float32(0.0)
+        var numerator = Float32(0.0)
+        var stride = value_dim + 1
+        for feature in range(dim):
+            var query_feature = max(q[query_index * dim + feature], Float32(0.0)) + Float32(1.0)
+            denominator += query_feature * statistics[feature * stride]
+            numerator += query_feature * statistics[feature * stride + value_feature + 1]
+        output[index] = numerator / denominator
+
+def solve({solve_signature}) raises:
+    # Reassociate phi(Q) @ (phi(K)^T @ V): linear in sequence length and only
+    # O(dim * value_dim) scratch instead of a quadratic score matrix.
+    var statistics_count = dim * (value_dim + 1)
+    var statistics = ctx.enqueue_create_buffer[DType.float32](statistics_count)
+    ctx.enqueue_function[build_statistics]({arguments}, statistics, grid_dim=((statistics_count + BLOCK_SIZE - 1) // BLOCK_SIZE, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))
+    ctx.enqueue_function[kernel]({arguments}, statistics, grid_dim=((seq * value_dim + BLOCK_SIZE - 1) // BLOCK_SIZE, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))
+    ctx.synchronize()
+'''
+
+
+def _sliding_attention_source() -> str:
+    kernel_signature, solve_signature, arguments = _contract("sliding_attention")
+    return f'''from std.gpu import block_idx, thread_idx
+from std.gpu.host import DeviceContext, DeviceBuffer
+from std.memory import UnsafePointer
+from std.math import exp, sqrt
+
+comptime BLOCK_SIZE = {BLOCK_SIZE}
+
+def compute_window_scores({kernel_signature}, scores: UnsafePointer[mut=True, Float32, MutAnyOrigin]):
+    var score_width = 2 * window + 1
+    var score_index = Int(block_idx.x) * BLOCK_SIZE + Int(thread_idx.x)
+    if score_index < seq * score_width:
+        var query_index = score_index // score_width
+        var key_index = query_index + score_index % score_width - window
+        var score = Float32.MIN_FINITE
+        if key_index >= 0 and key_index < seq:
+            score = Float32(0.0)
+            for feature in range(dim):
+                score += q[query_index * dim + feature] * k[key_index * dim + feature]
+            score /= sqrt(Float32(dim))
+        scores[score_index] = score
 
 def kernel({kernel_signature}, scores: UnsafePointer[mut=True, Float32, MutAnyOrigin]):
     var index = Int(block_idx.x) * BLOCK_SIZE + Int(thread_idx.x)
     if index < seq * value_dim:
         var query_index = index // value_dim
-        var feature = index % value_dim
+        var value_feature = index % value_dim
+        var first_key = max(0, query_index - window)
+        var last_key = min(seq - 1, query_index + window)
+        var score_width = 2 * window + 1
+        var score_start = query_index * score_width
+        var highest = Float32.MIN_FINITE
+        for key_index in range(first_key, last_key + 1):
+            var score_offset = key_index - query_index + window
+            highest = max(highest, scores[score_start + score_offset])
         var denominator = Float32(0.0)
-        var result = Float32(0.0)
-        for key_index in range(seq):
-            var score = scores[query_index * seq + key_index]
-            denominator += score
-            result += score * v[key_index * value_dim + feature]
-        output[index] = result / denominator
+        var numerator = Float32(0.0)
+        for key_index in range(first_key, last_key + 1):
+            var score_offset = key_index - query_index + window
+            var weight = exp(scores[score_start + score_offset] - highest)
+            denominator += weight
+            numerator += weight * v[key_index * value_dim + value_feature]
+        output[index] = numerator / denominator
 
 def solve({solve_signature}) raises:
-    var scores = ctx.enqueue_create_buffer[DType.float32](seq * seq)
-    ctx.enqueue_function[compute_scores]({arguments}, scores, grid_dim=((seq * seq + BLOCK_SIZE - 1) // BLOCK_SIZE, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))
-    ctx.enqueue_function[kernel]({arguments}, scores, grid_dim=((seq * value_dim + BLOCK_SIZE - 1) // BLOCK_SIZE, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))
+    # Materialize only the local band so query-key dot products are reused by
+    # every value feature: O(seq*window*(dim + value_dim)), not quadratic.
+    var score_width = 2 * window + 1
+    var score_count = seq * score_width
+    var output_count = seq * value_dim
+    var scores = ctx.enqueue_create_buffer[DType.float32](score_count)
+    ctx.enqueue_function[compute_window_scores]({arguments}, scores, grid_dim=((score_count + BLOCK_SIZE - 1) // BLOCK_SIZE, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))
+    ctx.enqueue_function[kernel]({arguments}, scores, grid_dim=((output_count + BLOCK_SIZE - 1) // BLOCK_SIZE, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))
     ctx.synchronize()
 '''
 
@@ -1126,7 +1306,7 @@ def _attention_sources() -> dict[str, str]:
     return {
         "dense_attention": _attention_source("dense_attention", "dense"),
         "causal_attention": _attention_source("causal_attention", "causal"),
-        "sliding_attention": _attention_source("sliding_attention", "sliding"),
+        "sliding_attention": _sliding_attention_source(),
         "alibi_attention": _attention_source("alibi_attention", "alibi"),
         "decayed_causal_attention": _attention_source("decayed_causal_attention", "decay"),
         "sink_augmented_attention": _attention_source("sink_augmented_attention", "sink"),
@@ -1346,6 +1526,81 @@ def solve({solve_signature}) raises:
 '''
 
 
+def _grid_shortest_path_source() -> str:
+    _, solve_signature, _ = _contract("grid_shortest_path")
+    return f'''from std.atomic import Atomic
+from std.gpu import block_idx, thread_idx
+from std.gpu.host import DeviceContext, DeviceBuffer
+from std.gpu.primitives import block
+from std.memory import UnsafePointer
+
+comptime BLOCK_SIZE = {BLOCK_SIZE}
+
+def initialize(distances: UnsafePointer[mut=True, Int32, MutAnyOrigin], queue: UnsafePointer[mut=True, Int32, MutAnyOrigin], queue_count: UnsafePointer[mut=True, Int32, MutAnyOrigin], count: Int, source: Int, infinity: Int):
+    var cell = Int(block_idx.x) * BLOCK_SIZE + Int(thread_idx.x)
+    if cell < count:
+        distances[cell] = Int32(0) if cell == source else Int32(infinity)
+    if cell == 0:
+        queue[0] = Int32(source)
+        queue_count[0] = Int32(1)
+
+def kernel(grid: UnsafePointer[mut=True, Int32, MutAnyOrigin], distances: UnsafePointer[mut=True, Int32, MutAnyOrigin], queue_a: UnsafePointer[mut=True, Int32, MutAnyOrigin], queue_b: UnsafePointer[mut=True, Int32, MutAnyOrigin], count_a: UnsafePointer[mut=True, Int32, MutAnyOrigin], count_b: UnsafePointer[mut=True, Int32, MutAnyOrigin], rows: Int, cols: Int, infinity: Int):
+    var lane = Int(thread_idx.x)
+    var use_a = True
+    var lane_count = count_a[0] if lane == 0 else Int32(0)
+    var frontier_count = Int(block.sum[block_size=BLOCK_SIZE](lane_count))
+    while frontier_count > 0:
+        if lane == 0:
+            if use_a:
+                count_b[0] = Int32(0)
+            else:
+                count_a[0] = Int32(0)
+        _ = block.sum[block_size=BLOCK_SIZE](Int32(0))
+        for frontier_index in range(lane, frontier_count, BLOCK_SIZE):
+            var cell = Int(queue_a[frontier_index] if use_a else queue_b[frontier_index])
+            var row = cell // cols
+            var col = cell % cols
+            var next_distance = distances[cell] + Int32(1)
+            for direction in range(4):
+                var neighbor = Int(-1)
+                if direction == 0 and row > 0:
+                    neighbor = cell - cols
+                elif direction == 1 and row + 1 < rows:
+                    neighbor = cell + cols
+                elif direction == 2 and col > 0:
+                    neighbor = cell - 1
+                elif direction == 3 and col + 1 < cols:
+                    neighbor = cell + 1
+                if neighbor >= 0 and grid[neighbor] == Int32(0):
+                    var expected = Int32(infinity)
+                    if Atomic[DType.int32].compare_exchange(distances + neighbor, expected, next_distance):
+                        if use_a:
+                            var slot = Atomic[DType.int32].fetch_add(count_b, Int32(1))
+                            queue_b[Int(slot)] = Int32(neighbor)
+                        else:
+                            var slot = Atomic[DType.int32].fetch_add(count_a, Int32(1))
+                            queue_a[Int(slot)] = Int32(neighbor)
+        _ = block.sum[block_size=BLOCK_SIZE](Int32(0))
+        lane_count = (count_b[0] if use_a else count_a[0]) if lane == 0 else Int32(0)
+        frontier_count = Int(block.sum[block_size=BLOCK_SIZE](lane_count))
+        use_a = not use_a
+
+def solve({solve_signature}) raises:
+    var count = rows * cols
+    var blocks = (count + BLOCK_SIZE - 1) // BLOCK_SIZE
+    var queue_a = ctx.enqueue_create_buffer[DType.int32](count)
+    var queue_b = ctx.enqueue_create_buffer[DType.int32](count)
+    var count_a = ctx.enqueue_create_buffer[DType.int32](1)
+    var count_b = ctx.enqueue_create_buffer[DType.int32](1)
+    ctx.enqueue_function[initialize](distances, queue_a, count_a, count, source, infinity, grid_dim=(blocks, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))
+    # A persistent cooperative frontier visits each open cell once and checks
+    # each grid edge once: O(vertices + edges), with atomic claiming preventing
+    # duplicate queue entries from converging paths.
+    ctx.enqueue_function[kernel](grid, distances, queue_a, queue_b, count_a, count_b, rows, cols, infinity, grid_dim=(1, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))
+    ctx.synchronize()
+'''
+
+
 def _fft1d_source() -> str:
     kernel_signature, solve_signature, arguments = _contract("fft1d")
     return f'''from std.gpu import block_idx, thread_idx
@@ -1355,7 +1610,52 @@ from std.math import cos, sin
 
 comptime BLOCK_SIZE = {BLOCK_SIZE}
 
-def kernel({kernel_signature}):
+def bit_reverse({kernel_signature}, stages: Int):
+    var sample = Int(block_idx.x) * BLOCK_SIZE + Int(thread_idx.x)
+    if sample < n:
+        var remaining = sample
+        var reversed_index = Int(0)
+        for _ in range(stages):
+            reversed_index = 2 * reversed_index + remaining % 2
+            remaining = remaining // 2
+        out_real[reversed_index] = real[sample]
+        out_imag[reversed_index] = imag[sample]
+
+def kernel(out_real: UnsafePointer[mut=True, Float32, MutAnyOrigin], out_imag: UnsafePointer[mut=True, Float32, MutAnyOrigin], n: Int, width: Int):
+    var butterfly = Int(block_idx.x) * BLOCK_SIZE + Int(thread_idx.x)
+    if butterfly < n // 2:
+        var half = width // 2
+        var group = butterfly // half
+        var offset = butterfly % half
+        var even_index = group * width + offset
+        var odd_index = even_index + half
+        var angle = -Float32(2.0) * Float32(3.14159265358979323846) * Float32(offset) / Float32(width)
+        var cosine = cos(angle)
+        var sine = sin(angle)
+        if abs(cosine) < Float32(0.000001):
+            cosine = Float32(0.0)
+        elif abs(cosine - Float32(1.0)) < Float32(0.000001):
+            cosine = Float32(1.0)
+        elif abs(cosine + Float32(1.0)) < Float32(0.000001):
+            cosine = Float32(-1.0)
+        if abs(sine) < Float32(0.000001):
+            sine = Float32(0.0)
+        elif abs(sine - Float32(1.0)) < Float32(0.000001):
+            sine = Float32(1.0)
+        elif abs(sine + Float32(1.0)) < Float32(0.000001):
+            sine = Float32(-1.0)
+        var even_real = out_real[even_index]
+        var even_imag = out_imag[even_index]
+        var odd_real = out_real[odd_index]
+        var odd_imag = out_imag[odd_index]
+        var rotated_real = odd_real * cosine - odd_imag * sine
+        var rotated_imag = odd_real * sine + odd_imag * cosine
+        out_real[even_index] = even_real + rotated_real
+        out_imag[even_index] = even_imag + rotated_imag
+        out_real[odd_index] = even_real - rotated_real
+        out_imag[odd_index] = even_imag - rotated_imag
+
+def direct_spectrum({kernel_signature}):
     var frequency = Int(block_idx.x) * BLOCK_SIZE + Int(thread_idx.x)
     if frequency < n:
         # NVIDIA's Mojo math library does not expose Float64 sin/cos. Compute
@@ -1385,7 +1685,104 @@ def kernel({kernel_signature}):
         out_imag[frequency] = Float32(imag_total)
 
 def solve({solve_signature}) raises:
-    ctx.enqueue_function[kernel]({arguments}, grid_dim=((n + BLOCK_SIZE - 1) // BLOCK_SIZE, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))
+    var blocks = (n + BLOCK_SIZE - 1) // BLOCK_SIZE
+    var stages = Int(0)
+    var power_of_two = Int(1)
+    while power_of_two < n:
+        power_of_two *= 2
+        stages += 1
+    if power_of_two == n:
+        ctx.enqueue_function[bit_reverse]({arguments}, stages, grid_dim=(blocks, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))
+        var width = Int(2)
+        var butterfly_blocks = (n // 2 + BLOCK_SIZE - 1) // BLOCK_SIZE
+        while width <= n:
+            ctx.enqueue_function[kernel](out_real, out_imag, n, width, grid_dim=(butterfly_blocks, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))
+            width *= 2
+    else:
+        # The task contract promises O(n log n) for power-of-two lengths; a
+        # direct fallback keeps arbitrary small curriculum cases well-defined.
+        ctx.enqueue_function[direct_spectrum]({arguments}, grid_dim=(blocks, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))
+    ctx.synchronize()
+'''
+
+
+def _separable_dft2d_source() -> str:
+    _, solve_signature, _ = _contract("dft2d")
+    return f'''from std.gpu import block_idx, thread_idx
+from std.gpu.host import DeviceContext, DeviceBuffer
+from std.memory import UnsafePointer
+from std.math import cos, sin
+
+comptime BLOCK_SIZE = {BLOCK_SIZE}
+
+def transform_rows(real: UnsafePointer[mut=True, Float32, MutAnyOrigin], imag: UnsafePointer[mut=True, Float32, MutAnyOrigin], scratch_real: UnsafePointer[mut=True, Float32, MutAnyOrigin], scratch_imag: UnsafePointer[mut=True, Float32, MutAnyOrigin], rows: Int, cols: Int):
+    var frequency = Int(block_idx.x) * BLOCK_SIZE + Int(thread_idx.x)
+    if frequency < rows * cols:
+        var row = frequency // cols
+        var frequency_col = frequency % cols
+        var real_total = Float64(0.0)
+        var imag_total = Float64(0.0)
+        for input_col in range(cols):
+            var angle = -Float32(2.0) * Float32(3.14159265358979323846) * Float32(frequency_col * input_col) / Float32(cols)
+            var cosine = cos(angle)
+            var sine = sin(angle)
+            if abs(cosine) < Float32(0.000001):
+                cosine = Float32(0.0)
+            elif abs(cosine - Float32(1.0)) < Float32(0.000001):
+                cosine = Float32(1.0)
+            elif abs(cosine + Float32(1.0)) < Float32(0.000001):
+                cosine = Float32(-1.0)
+            if abs(sine) < Float32(0.000001):
+                sine = Float32(0.0)
+            elif abs(sine - Float32(1.0)) < Float32(0.000001):
+                sine = Float32(1.0)
+            elif abs(sine + Float32(1.0)) < Float32(0.000001):
+                sine = Float32(-1.0)
+            var input_index = row * cols + input_col
+            real_total += Float64(real[input_index]) * Float64(cosine) - Float64(imag[input_index]) * Float64(sine)
+            imag_total += Float64(real[input_index]) * Float64(sine) + Float64(imag[input_index]) * Float64(cosine)
+        scratch_real[frequency] = Float32(real_total)
+        scratch_imag[frequency] = Float32(imag_total)
+
+def kernel(scratch_real: UnsafePointer[mut=True, Float32, MutAnyOrigin], scratch_imag: UnsafePointer[mut=True, Float32, MutAnyOrigin], out_real: UnsafePointer[mut=True, Float32, MutAnyOrigin], out_imag: UnsafePointer[mut=True, Float32, MutAnyOrigin], rows: Int, cols: Int):
+    var frequency = Int(block_idx.x) * BLOCK_SIZE + Int(thread_idx.x)
+    if frequency < rows * cols:
+        var frequency_row = frequency // cols
+        var col = frequency % cols
+        var real_total = Float64(0.0)
+        var imag_total = Float64(0.0)
+        for input_row in range(rows):
+            var angle = -Float32(2.0) * Float32(3.14159265358979323846) * Float32(frequency_row * input_row) / Float32(rows)
+            var cosine = cos(angle)
+            var sine = sin(angle)
+            if abs(cosine) < Float32(0.000001):
+                cosine = Float32(0.0)
+            elif abs(cosine - Float32(1.0)) < Float32(0.000001):
+                cosine = Float32(1.0)
+            elif abs(cosine + Float32(1.0)) < Float32(0.000001):
+                cosine = Float32(-1.0)
+            if abs(sine) < Float32(0.000001):
+                sine = Float32(0.0)
+            elif abs(sine - Float32(1.0)) < Float32(0.000001):
+                sine = Float32(1.0)
+            elif abs(sine + Float32(1.0)) < Float32(0.000001):
+                sine = Float32(-1.0)
+            var input_index = input_row * cols + col
+            real_total += Float64(scratch_real[input_index]) * Float64(cosine) - Float64(scratch_imag[input_index]) * Float64(sine)
+            imag_total += Float64(scratch_real[input_index]) * Float64(sine) + Float64(scratch_imag[input_index]) * Float64(cosine)
+        out_real[frequency] = Float32(real_total)
+        out_imag[frequency] = Float32(imag_total)
+
+def solve({solve_signature}) raises:
+    var count = rows * cols
+    var blocks = (count + BLOCK_SIZE - 1) // BLOCK_SIZE
+    var scratch_real = ctx.enqueue_create_buffer[DType.float32](count)
+    var scratch_imag = ctx.enqueue_create_buffer[DType.float32](count)
+    # Separability gives O(rows*cols*(rows+cols)) rather than a full 2-D
+    # frequency bin scanning every input coordinate in one quadratic product.
+    ctx.enqueue_function[transform_rows](real, imag, scratch_real, scratch_imag, rows, cols, grid_dim=(blocks, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))
+    ctx.enqueue_function[kernel](scratch_real, scratch_imag, out_real, out_imag, rows, cols, grid_dim=(blocks, 1, 1), block_dim=(BLOCK_SIZE, 1, 1))
+    ctx.synchronize()
 '''
 
 
@@ -1524,6 +1921,11 @@ def solve({solve_signature}) raises:
 
 def _build_overrides() -> dict[str, str]:
     values = {
+        "parallel_sort": _radix_order_source("parallel_sort", signed=True),
+        "top_k": _radix_order_source("top_k", signed=True, top_k=True),
+        "unsigned_radix_sort": _radix_order_source(
+            "unsigned_radix_sort", signed=False
+        ),
         "reduce_sum": _reduction_source(
             "reduce_sum", length="n", initial="Float32(0.0)", contribution="x[index]"
         ),
@@ -1579,7 +1981,9 @@ def _build_overrides() -> dict[str, str]:
             "expert_router": _expert_router_source(),
             "integer_matrix_power": _matrix_power_source(),
             "all_pairs_paths": _all_pairs_paths_source(),
+            "grid_shortest_path": _grid_shortest_path_source(),
             "fft1d": _fft1d_source(),
+            "dft2d": _separable_dft2d_source(),
             "swiglu_mlp": _swiglu_mlp_source(),
             "transformer_residual_block": _transformer_block_source(
                 "transformer_residual_block", rms=False

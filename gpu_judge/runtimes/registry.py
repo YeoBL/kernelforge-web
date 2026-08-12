@@ -359,8 +359,8 @@ def _execute_triton(task_id: str, source: str) -> dict[str, Any]:
         raw_buffers = {name: SimBuffer(name, copy.deepcopy(values), trace) for name, values in case["buffers"].items()}
         buffers = TritonBufferMap(
             raw_buffers,
-            lambda reference, scratch_name: SimBuffer(
-                scratch_name, [0.0] * len(reference), trace,
+            lambda reference, scratch_name, count: SimBuffer(
+                scratch_name, [0.0] * count, trace,
             ),
         )
         arguments: list[Any] = []

@@ -9,6 +9,10 @@ multiple explicitly launched helpers.
 from __future__ import annotations
 
 from gpu_judge.engine import _SPECS_BY_ID
+from gpu_judge.runtimes.triton_must_composites import triton_must_composite_solution
+from gpu_judge.runtimes.triton_must_reductions import triton_must_reduction_solution
+from gpu_judge.runtimes.triton_must_scans_selection import triton_must_scan_selection_solution
+from gpu_judge.runtimes.triton_must_spectral_graph import triton_must_spectral_graph_solution
 
 
 _IMPORTS = """import triton
@@ -20,6 +24,45 @@ import triton.language as tl
 # algorithm over a production-scale multi-CTA implementation.  Keep the marker
 # in generated source so native calibration can exclude them automatically.
 _TEACHING_REFERENCE = "# KF_TEACHING_REFERENCE: correctness-oriented; exclude from performance calibration.\n\n"
+
+
+def _sliding_attention_candidate(operation: str) -> str | None:
+    if operation != "sliding_attention":
+        return None
+    return _IMPORTS + """@triton.jit
+def sliding_kernel(q, k, v, out, seq, dim, value_dim, window, WINDOW: tl.constexpr, DIM: tl.constexpr, VALUE_DIM: tl.constexpr, BLOCK_DIM: tl.constexpr, BLOCK_VALUE: tl.constexpr):
+    query = tl.program_id(0)
+    value_offsets = tl.program_id(1) * BLOCK_VALUE + tl.arange(0, BLOCK_VALUE)
+    value_mask = value_offsets < value_dim
+    features = tl.arange(0, BLOCK_DIM)
+    feature_mask = features < dim
+    query_values = tl.load(q + query * dim + features, mask=feature_mask, other=0.0)
+    highest = -float("inf")
+    for relative in tl.static_range(-WINDOW, WINDOW + 1):
+        key = query + relative
+        active = (key >= 0) & (key < seq)
+        key_values = tl.load(k + key * dim + features, mask=feature_mask & active, other=0.0)
+        score = tl.sum(query_values * key_values, axis=0) / tl.sqrt(dim * 1.0)
+        highest = tl.maximum(highest, tl.where(active, score, -float("inf")))
+    denominator = 0.0
+    result = tl.zeros((BLOCK_VALUE,), tl.float32)
+    for relative in tl.static_range(-WINDOW, WINDOW + 1):
+        key = query + relative
+        active = (key >= 0) & (key < seq)
+        key_values = tl.load(k + key * dim + features, mask=feature_mask & active, other=0.0)
+        score = tl.sum(query_values * key_values, axis=0) / tl.sqrt(dim * 1.0)
+        weight = tl.where(active, tl.exp(score - highest), 0.0)
+        values = tl.load(v + key * value_dim + value_offsets, mask=value_mask & active, other=0.0)
+        denominator += weight
+        result += weight * values
+    tl.store(out + query * value_dim + value_offsets, result / denominator, mask=value_mask)
+
+def solve(buffers, params):
+    block_dim = triton.next_power_of_2(params["dim"])
+    block_value = min(64, triton.next_power_of_2(params["value_dim"]))
+    grid = (params["seq"], triton.cdiv(params["value_dim"], block_value))
+    sliding_kernel[grid](buffers["q"], buffers["k"], buffers["v"], buffers["out"], params["seq"], params["dim"], params["value_dim"], params["window"], WINDOW=params["window"], DIM=params["dim"], VALUE_DIM=params["value_dim"], BLOCK_DIM=block_dim, BLOCK_VALUE=block_value)
+"""
 
 
 def _row_reduction(operation: str) -> str | None:
@@ -955,8 +998,21 @@ def solve(buffers, params):
 
 def triton_solution_for(task_id: str) -> str | None:
     """Return an authored Triton source module when the operation needs one."""
+    must_rewrite = triton_must_composite_solution(task_id)
+    if must_rewrite is not None:
+        return must_rewrite
+    must_rewrite = triton_must_reduction_solution(task_id)
+    if must_rewrite is not None:
+        return must_rewrite
+    must_rewrite = triton_must_scan_selection_solution(task_id)
+    if must_rewrite is not None:
+        return must_rewrite
+    must_rewrite = triton_must_spectral_graph_solution(task_id)
+    if must_rewrite is not None:
+        return must_rewrite
     operation = _SPECS_BY_ID[task_id].operation
     for builder in (
+        _sliding_attention_candidate,
         _row_reduction,
         _scan_or_compaction,
         _sparse,

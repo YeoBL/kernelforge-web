@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+import types
 from typing import Any, Mapping, Sequence
 
 import torch
@@ -59,6 +61,32 @@ class PyTorchAdapter:
 
     def tensor(self, values: list[Any]) -> torch.Tensor:
         return torch.tensor(values, device=self.device)
+
+    def invoke(
+        self,
+        solve: Any,
+        buffers: Mapping[str, Any],
+        params: Mapping[str, Any],
+    ) -> Any:
+        """Invoke code with a discoverable module for TorchDynamo.
+
+        Tensor submissions are evaluated in an isolated namespace named
+        ``submission``. Structured operators such as ``torch.while_loop`` ask
+        TorchDynamo to resolve the function's module while capturing its body,
+        so expose that namespace only for the duration of the call.
+        """
+        module_name = str(getattr(solve, "__module__", "submission"))
+        previous = sys.modules.get(module_name)
+        module = types.ModuleType(module_name)
+        module.__dict__.update(solve.__globals__)
+        sys.modules[module_name] = module
+        try:
+            return solve(buffers, params)
+        finally:
+            if previous is None:
+                sys.modules.pop(module_name, None)
+            else:
+                sys.modules[module_name] = previous
 
     def values(self, value: Any) -> list[Any]:
         tensor = value if isinstance(value, torch.Tensor) else torch.as_tensor(value)

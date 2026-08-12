@@ -9,7 +9,33 @@ from gpu_judge.runtimes.triton_compat import compile_triton_source
 from gpu_judge.runtimes.triton_solutions import triton_solution_for
 
 
+MUST_REWRITE_TASKS = {
+    "reduce_sum", "reduce_max", "dot_product", "histogram", "count_matches",
+    "inclusive_scan", "exclusive_scan", "stream_compaction", "parallel_sort",
+    "top_k", "sliding_attention", "monte_carlo_circle", "mean_squared_error",
+    "sampled_integral", "count_grid_value", "count_volume_value", "range_sum_1d",
+    "range_sum_2d", "range_sum_3d", "fixed_window_max_sum", "fp16_dot",
+    "nucleus_filter", "segmented_exclusive_scan", "merge_sorted_buffers",
+    "decimal_digit_adder", "dft2d", "swiglu_mlp", "low_rank_adapter",
+    "ppo_clipped_objective", "unsigned_radix_sort", "fft1d",
+    "grid_shortest_path", "kernelized_attention", "transformer_residual_block",
+    "gated_transformer_block",
+}
+
+
 class AuthoredTritonSolutionTests(unittest.TestCase):
+    def test_must_rewrite_catalog_is_complete_and_performance_candidate(self) -> None:
+        self.assertEqual(len(MUST_REWRITE_TASKS), 35)
+        for task_id in MUST_REWRITE_TASKS:
+            source = triton_solution_for(task_id)
+            assert source is not None
+            with self.subTest(task=task_id):
+                compiled = compile_triton_source(source)
+                self.assertTrue(compiled.has_orchestrator)
+                self.assertTrue(compiled.kernels)
+                self.assertNotIn("KF_TEACHING_REFERENCE", source)
+                self.assertNotIn("KF_SINGLE_PROGRAM", source)
+
     def test_every_authored_override_passes_local_compatibility_cases(self) -> None:
         authored = 0
         for spec in _SPECS:
@@ -69,7 +95,7 @@ class AuthoredTritonSolutionTests(unittest.TestCase):
             "stream_compaction": ("tl.cumsum", "tl.sum"),
             "segmented_exclusive_scan": ("tl.associative_scan",),
             "dense_attention": ("tl.sum", "tl.static_range"),
-            "parallel_sort": ("tl.sort",),
+            "parallel_sort": ("bitonic_stage_kernel", "buffers.scratch"),
             "expert_router": ("tl.argmax", "router_normalize_kernel"),
             "bfs_edge_relaxation": ("tl.atomic_min",),
         }
@@ -102,29 +128,18 @@ class AuthoredTritonSolutionTests(unittest.TestCase):
 
     def test_non_baseline_families_are_explicitly_marked(self) -> None:
         teaching_tasks = {
-            "stream_compaction",
-            "segmented_exclusive_scan",
             "sparse_matvec",
             "sparse_dense_product",
-            "parallel_sort",
-            "top_k",
-            "merge_sorted_buffers",
-            "nucleus_filter",
-            "unsigned_radix_sort",
             "dense_attention",
             "causal_attention",
-            "sliding_attention",
             "alibi_attention",
             "decayed_causal_attention",
             "sink_augmented_attention",
-            "kernelized_attention",
             "quantized_cache_attention",
             "grouped_query_attention",
             "multihead_attention",
             "multihead_cross_attention",
             "all_pairs_paths",
-            "transformer_residual_block",
-            "gated_transformer_block",
         }
         for task_id in teaching_tasks:
             source = triton_solution_for(task_id)
@@ -144,11 +159,15 @@ class AuthoredTritonSolutionTests(unittest.TestCase):
                 self.assertNotIn("**", source)
 
     def test_layer_norm_references_use_anchor_relative_centering(self) -> None:
-        for task_id in ("layer_norm", "transformer_residual_block"):
+        expected_anchor_names = {
+            "layer_norm": "offset_values",
+            "transformer_residual_block": "offsets_from_anchor",
+        }
+        for task_id, anchor_name in expected_anchor_names.items():
             source = triton_solution_for(task_id)
             assert source is not None
             with self.subTest(task=task_id):
-                self.assertIn("offset_values", source)
+                self.assertIn(anchor_name, source)
                 self.assertIn("constant_row", source)
 
     def test_authoritative_native_failures_have_authored_container_free_sources(self) -> None:

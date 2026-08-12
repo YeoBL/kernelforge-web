@@ -17,6 +17,12 @@ from typing import Any, Mapping, Sequence
 import torch
 
 from gpu_judge.engine import _values_close
+from gpu_judge.runtimes.cute_workspaces import (
+    constexpr_parameter_names,
+    workspace_elements,
+    workspace_is_integer,
+    workspace_names,
+)
 
 
 class CuteSourceError(ValueError):
@@ -80,6 +86,7 @@ def execute_native_cute(
         with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
             solve, temporary = _load_solve(source)
         names = list(inspect.signature(solve).parameters)
+        constexpr_names = constexpr_parameter_names(source)
     except Exception as error:
         return {
             "success": False,
@@ -103,18 +110,18 @@ def execute_native_cute(
                 name: torch.tensor(list(values), device="cuda")
                 for name, values in case["buffers"].items()
             }
-            if task_id == "integer_matrix_power":
-                # Exponentiation-by-squaring needs two n-by-n matrices in
-                # addition to the public output. They are real CUDA tensors,
-                # not simulator-only Python storage.
-                scratch_elements = int(case["params"]["n"]) ** 2
-                for scratch_name in ("scratch_base", "scratch_result"):
-                    if scratch_name in names:
-                        tensors[scratch_name] = torch.empty(
-                            scratch_elements,
-                            dtype=tensors["out"].dtype,
-                            device="cuda",
-                        )
+            reference_tensor = tensors.get("out", next(iter(tensors.values())))
+            for scratch_name in workspace_names(names):
+                dtype = (
+                    torch.int64
+                    if workspace_is_integer(scratch_name, case)
+                    else reference_tensor.dtype
+                )
+                tensors[scratch_name] = torch.empty(
+                    workspace_elements(task_id, scratch_name, case),
+                    dtype=dtype,
+                    device="cuda",
+                )
             arguments: list[Any] = []
             unknown: list[str] = []
             for name in names:
@@ -140,10 +147,7 @@ def execute_native_cute(
                     runtime_arguments = [
                         argument
                         for name, argument in zip(names, arguments)
-                        if not (
-                            task_id == "integer_matrix_power"
-                            and name == "exponent"
-                        )
+                        if name not in constexpr_names
                     ]
                     compiled(*runtime_arguments)
                     torch.cuda.synchronize()

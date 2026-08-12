@@ -16,9 +16,18 @@ from gpu_judge.engine import _SPECS_BY_ID, _base_cases, _solution_body
 from gpu_judge.runtimes.cuda_emulator import _logical_expressions, cuda_kernel_contract
 from gpu_judge.runtimes.triton_solutions import triton_solution_for
 from gpu_judge.runtimes.cute_model_overrides import (
-    authored_program,
+    authored_program as core_cute_program,
     kernel_plan,
     native_safe_body,
+)
+from gpu_judge.runtimes.cute_critical_attention import (
+    authored_program as critical_attention_program,
+)
+from gpu_judge.runtimes.cute_critical_dense import (
+    authored_program as critical_dense_program,
+)
+from gpu_judge.runtimes.cute_critical_scans import (
+    authored_program as critical_scan_program,
 )
 
 
@@ -664,7 +673,12 @@ def _contract(task_id: str) -> tuple[list[tuple[str, str, bool]], tuple[str, str
 
 def _cute_model_code(task_id: str) -> str:
     spec = _SPECS_BY_ID[task_id]
-    complete_program = authored_program(spec.operation)
+    complete_program = (
+        critical_attention_program(spec.operation)
+        or critical_dense_program(spec.operation)
+        or critical_scan_program(spec.operation)
+        or core_cute_program(spec.operation)
+    )
     if complete_program is not None:
         return complete_program
     parameters, logical = _contract(task_id)

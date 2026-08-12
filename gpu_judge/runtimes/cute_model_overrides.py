@@ -134,7 +134,11 @@ _VECTOR_EXPRESSIONS = {
         "out", "x",
         "x[global_x] if x[global_x] >= 0.0 else slope * x[global_x]",
     ),
-    "sigmoid": ("out", "x", "1.0 / (1.0 + cute.exp(-x[global_x]))"),
+    "sigmoid": (
+        "out", "x",
+        "1.0 / (1.0 + cute.exp(-x[global_x])) if x[global_x] >= 0.0 "
+        "else cute.exp(x[global_x]) / (1.0 + cute.exp(x[global_x]))",
+    ),
     "silu": (
         "out", "x",
         "x[global_x] / (1.0 + cute.exp(-x[global_x]))",

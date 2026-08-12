@@ -928,6 +928,12 @@ def _relationship_constraints(spec: TaskSpec, params: dict[str, Any]) -> list[st
         constraints.append(r"- Every token ID satisfies $0 \le \mathrm{tokens}_i < \mathrm{vocab}$.")
     if spec.operation == "cross_entropy":
         constraints.append(r"- Every target class satisfies $0 \le \mathrm{targets}_{r} < \mathrm{cols}$.")
+    if spec.operation == "ols":
+        constraints.append(r"- $n \ge 2$, and `x` contains at least two distinct finite values so its variance is nonzero.")
+    if spec.operation == "rope":
+        constraints.append(r"- $\mathrm{dim}$ is even, so every feature belongs to exactly one adjacent pair.")
+    if spec.operation == "speculative_verify":
+        constraints.append(r"- Every draft probability is strictly positive; target probabilities and uniforms lie in $[0,1]$.")
     return constraints
 
 

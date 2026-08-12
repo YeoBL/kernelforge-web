@@ -184,7 +184,9 @@ def execute_native_triton(source: str, cases: Sequence[Mapping[str, Any]]) -> di
         block, grid = _power_of_two_block(case)
         buffers = TritonBufferMap(
             {name: _tensor(values) for name, values in case["buffers"].items()},
-            lambda reference, _scratch_name: torch.empty_like(reference),
+            lambda reference, _scratch_name, count: torch.empty(
+                count, device=reference.device, dtype=reference.dtype,
+            ),
         )
         arguments: list[Any] = []
         meta: dict[str, Any] = {}

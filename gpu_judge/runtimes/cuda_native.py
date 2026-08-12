@@ -698,6 +698,12 @@ def build_native_translation_unit(
     benchmark_function, benchmark_call = _native_benchmark_function(task_id, cases, parameters)
     return f'''#include <cuda_runtime.h>
 #include <math_constants.h>
+#include <thrust/device_ptr.h>
+#include <thrust/execution_policy.h>
+#include <thrust/functional.h>
+#include <thrust/merge.h>
+#include <thrust/scan.h>
+#include <thrust/sort.h>
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>

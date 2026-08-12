@@ -13,6 +13,7 @@ from gpu_judge.runtimes.mojo_optimized_solutions import (
     optimized_mojo_solution,
 )
 from gpu_judge.runtimes.model_solutions import model_solution_for
+from gpu_judge.runtimes.registry import execute_runtime
 from gpu_judge.runtimes.mojo_native import (
     _compiler_output,
     _failure_phase,
@@ -101,6 +102,18 @@ NATIVE_FAILURE_REPLACEMENTS = {
     "int4_weight_matmul",
 }
 
+MUST_REWRITE_REPLACEMENTS = {
+    "parallel_sort",
+    "top_k",
+    "sliding_attention",
+    "merge_sorted_buffers",
+    "dft2d",
+    "unsigned_radix_sort",
+    "fft1d",
+    "grid_shortest_path",
+    "kernelized_attention",
+}
+
 
 class MojoOptimizedSolutionTests(unittest.TestCase):
     def test_native_contract_allows_multiple_arbitrarily_named_gpu_helpers(self) -> None:
@@ -122,7 +135,7 @@ def solve(ctx, output) raises:
             "histogram",
             "inclusive_scan",
             "exclusive_scan",
-        } | ATTENTIONS | STAGED_AND_CONTAINER_FREE | NATIVE_FAILURE_REPLACEMENTS
+        } | ATTENTIONS | STAGED_AND_CONTAINER_FREE | NATIVE_FAILURE_REPLACEMENTS | MUST_REWRITE_REPLACEMENTS
         self.assertEqual(set(MOJO_OPTIMIZED_SOLUTIONS), expected)
         self.assertEqual(BLOCK_SIZE, 256)
         self.assertIsNone(optimized_mojo_solution("vector_add"))
@@ -225,6 +238,11 @@ def solve(ctx, output) raises:
                     self.assertIn("feature_tiles", source)
                     self.assertNotIn("enqueue_create_buffer", source)
                     self.assertEqual(source.count("ctx.enqueue_function["), 1)
+                elif task_id == "sliding_attention":
+                    self.assertIn("query_index - window", source)
+                    self.assertIn("query_index + window", source)
+                    self.assertIn("enqueue_create_buffer[DType.float32]", source)
+                    self.assertEqual(source.count("ctx.enqueue_function["), 2)
                 else:
                     self.assertIn("enqueue_create_buffer[DType.float32]", source)
                     self.assertGreaterEqual(source.count("ctx.enqueue_function["), 2)
@@ -278,6 +296,69 @@ def solve(ctx, output) raises:
         self.assertIn("abs(sine) < Float32(0.000001)", source)
         self.assertIn("var real_total = Float64", source)
         self.assertIn("out_real[frequency] = Float32(real_total)", source)
+        self.assertIn("def bit_reverse(", source)
+        self.assertIn("while width <= n:", source)
+        self.assertIn("def direct_spectrum(", source)
+
+    def test_contract_rewrites_have_the_advertised_algorithm_class(self) -> None:
+        for task_id in ("parallel_sort", "top_k", "unsigned_radix_sort"):
+            source = MOJO_OPTIMIZED_SOLUTIONS[task_id]
+            self.assertIn("block.prefix_sum", source)
+            self.assertIn("for bit_index in range(1, 32):", source)
+            self.assertNotIn("for candidate in range", source)
+            self.assertNotIn("for other in range", source)
+        self.assertIn(
+            "emit_topk", MOJO_OPTIMIZED_SOLUTIONS["top_k"]
+        )
+
+        merge = MOJO_OPTIMIZED_SOLUTIONS["merge_sorted_buffers"]
+        self.assertIn("while low < high:", merge)
+        self.assertIn("var b_count = global_index - a_count", merge)
+        self.assertNotIn("for candidate in range", merge)
+
+        sliding = MOJO_OPTIMIZED_SOLUTIONS["sliding_attention"]
+        self.assertIn("var first_key = max(0, query_index - window)", sliding)
+        self.assertIn("var last_key = min(seq - 1, query_index + window)", sliding)
+        self.assertNotIn("seq * seq", sliding)
+        self.assertIn("var score_count = seq * score_width", sliding)
+        self.assertIn("def compute_window_scores(", sliding)
+        self.assertEqual(sliding.count("ctx.enqueue_function["), 2)
+
+        linear = MOJO_OPTIMIZED_SOLUTIONS["kernelized_attention"]
+        self.assertIn("def build_statistics(", linear)
+        self.assertIn("dim * (value_dim + 1)", linear)
+        self.assertNotIn("seq * seq", linear)
+
+        dft = MOJO_OPTIMIZED_SOLUTIONS["dft2d"]
+        self.assertIn("def transform_rows(", dft)
+        self.assertEqual(dft.count("ctx.enqueue_function["), 2)
+        self.assertIn("O(rows*cols*(rows+cols))", dft)
+
+        grid = MOJO_OPTIMIZED_SOLUTIONS["grid_shortest_path"]
+        self.assertIn("from std.atomic import Atomic", grid)
+        self.assertIn("compare_exchange", grid)
+        self.assertIn("fetch_add", grid)
+        self.assertIn("while frontier_count > 0:", grid)
+        self.assertIn("O(vertices + edges)", grid)
+        self.assertNotIn("for _ in range(count):", grid)
+        self.assertIn("block_dim=(BLOCK_SIZE, 1, 1)", grid)
+
+        for task_id in MUST_REWRITE_REPLACEMENTS:
+            self.assertNotIn(task_id, MOJO_TEACHING_REFERENCE_TASKS)
+            self.assertNotIn(
+                "KF_TEACHING_REFERENCE", MOJO_OPTIMIZED_SOLUTIONS[task_id]
+            )
+
+    def test_contract_rewrites_pass_all_local_reference_cases(self) -> None:
+        # The compatibility runner checks integration and the shared 30-case
+        # contracts; native GPU compilation remains a separate cloud canary.
+        for task_id in MUST_REWRITE_REPLACEMENTS:
+            with self.subTest(task=task_id):
+                result = execute_runtime(
+                    task_id, MOJO_OPTIMIZED_SOLUTIONS[task_id], "mojo"
+                )
+                self.assertTrue(result["success"], result)
+                self.assertEqual((result["passed"], result["total"]), (30, 30))
 
     def test_transformer_gelu_avoids_unsupported_ptx_tanh(self) -> None:
         source = MOJO_OPTIMIZED_SOLUTIONS["transformer_residual_block"]

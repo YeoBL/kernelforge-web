@@ -44,6 +44,18 @@ def now() -> str:
 
 RUNTIME_IDS = ("cuda", "triton", "pytorch", "jax", "mojo", "cute")
 EXPECTED_CASES = EXPECTED_GPU_CASES
+MAX_NATIVE_AUDIT_CONCURRENCY = 10
+
+
+def validated_concurrency(value: int) -> int:
+    """Reject unsafe/accidental fan-out instead of silently changing it."""
+
+    if not 1 <= value <= MAX_NATIVE_AUDIT_CONCURRENCY:
+        raise ValueError(
+            "Native Modal audit concurrency must be between 1 and "
+            f"{MAX_NATIVE_AUDIT_CONCURRENCY}."
+        )
+    return value
 
 
 def available_solutions(
@@ -105,6 +117,7 @@ def available_solutions(
 def audit(
     tasks: list[dict[str, Any]], *, concurrency: int, sanitizer_mode: str
 ) -> dict[str, Any]:
+    concurrency = validated_concurrency(concurrency)
     if not tasks:
         raise ValueError("No model solutions were selected for native verification.")
     batch: dict[str, Any] = {
@@ -148,6 +161,7 @@ def audit(
                         "error": None,
                         "source_sha256": task["source_sha256"],
                         "algorithm_claim": task["algorithm_claim"],
+                        "expected_runner_sha256": task.get("expected_runner_sha256"),
                         "certification": None,
                     }
                     batch["runs"].append(run)
@@ -196,6 +210,18 @@ def audit(
                             result,
                             expected_runtime_id=run["runtime_id"],
                         )
+                        if acceptance_error is None and run.get("expected_runner_sha256"):
+                            actual_runner = (
+                                result.get("cloud", {}).get("runner_sha256")
+                                if isinstance(result, dict)
+                                and isinstance(result.get("cloud"), dict)
+                                else None
+                            )
+                            if actual_runner != run["expected_runner_sha256"]:
+                                acceptance_error = (
+                                    "Native worker runner hash does not match the stabilized "
+                                    "MUST-rewrite manifest. Redeploy the exact frozen judge sources."
+                                )
                         evidence = evidence_from_result(
                             task_id=run["task_id"],
                             runtime_id=run["runtime_id"],
@@ -275,24 +301,54 @@ def main() -> int:
     )
     parser.add_argument("--task", action="append", dest="tasks")
     parser.add_argument("--limit", type=int)
+    parser.add_argument(
+        "--must-rewrite-manifest",
+        type=Path,
+        help=(
+            "Audit only the exact stabilized 126-pair MUST-rewrite manifest. "
+            "The command aborts if any source hash changed or any pair is incomplete."
+        ),
+    )
     arguments = parser.parse_args()
+    try:
+        concurrency = validated_concurrency(arguments.concurrency)
+    except ValueError as error:
+        parser.error(str(error))
     requested_runtimes = arguments.runtime or ["all"]
     runtimes = RUNTIME_IDS if "all" in requested_runtimes else tuple(dict.fromkeys(requested_runtimes))
-    task_filter = set(arguments.tasks) if arguments.tasks else None
-    selected = [
-        solution
-        for runtime_id in runtimes
-        for solution in available_solutions(runtime_id, task_filter)
-    ]
-    if arguments.limit is not None:
-        selected = selected[: max(0, arguments.limit)]
+    if arguments.must_rewrite_manifest:
+        if arguments.tasks or arguments.limit is not None or runtimes != RUNTIME_IDS:
+            parser.error(
+                "--must-rewrite-manifest must audit all six runtimes and cannot be "
+                "combined with --task or --limit; partial MUST-rewrite audits are not accepted."
+            )
+        from scripts.must_rewrite_audit import (
+            load_manifest,
+            selected_solutions_from_manifest,
+        )
+
+        try:
+            selected = selected_solutions_from_manifest(
+                load_manifest(arguments.must_rewrite_manifest), runtimes=runtimes
+            )
+        except (ValueError, RuntimeError) as error:
+            parser.error(str(error))
+    else:
+        task_filter = set(arguments.tasks) if arguments.tasks else None
+        selected = [
+            solution
+            for runtime_id in runtimes
+            for solution in available_solutions(runtime_id, task_filter)
+        ]
+        if arguments.limit is not None:
+            selected = selected[: max(0, arguments.limit)]
     print(
         f"Auditing {len(selected)} model solutions across {', '.join(runtimes)}; "
         "learner submission history is untouched."
     )
     result = audit(
         selected,
-        concurrency=max(1, min(arguments.concurrency, 10)),
+        concurrency=concurrency,
         sanitizer_mode=arguments.sanitizer_mode,
     )
     print(f"Audit {result['status']}: {result['accepted']} accepted, {result['failed']} failed")

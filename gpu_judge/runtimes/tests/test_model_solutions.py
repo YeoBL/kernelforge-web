@@ -6,12 +6,45 @@ import unittest
 import numpy as np
 
 from gpu_judge import get_gpu_task, list_gpu_tasks
-from gpu_judge.engine import _SPECS_BY_ID
+from gpu_judge.engine import _SPECS_BY_ID, _case
 from gpu_judge.runtimes.model_solutions import model_solution_for
 from gpu_judge.runtimes.registry import execute_runtime, variant_for
+from gpu_judge.runtimes.tensor_jax import execute_jax_compat_code
 
 
 class DialectModelSolutionTests(unittest.TestCase):
+    def test_cute_must_rewrite_set_is_performance_candidate_and_correct(self) -> None:
+        task_ids = (
+            "sigmoid_kernel", "inclusive_scan", "exclusive_scan",
+            "stream_compaction", "parallel_sort", "top_k", "row_softmax",
+            "layer_norm", "rms_norm", "dense_attention", "causal_attention",
+            "sliding_attention", "bfs_edge_relaxation", "least_squares_fit",
+            "range_sum_1d", "range_sum_2d", "range_sum_3d",
+            "fixed_window_max_sum", "alibi_attention", "nucleus_filter",
+            "merge_sorted_buffers", "dft2d", "grouped_query_attention",
+            "residual_rms_fusion", "swiglu_mlp", "low_rank_adapter",
+            "decayed_causal_attention", "quantized_cache_attention",
+            "sink_augmented_attention", "multihead_attention",
+            "multihead_cross_attention", "unsigned_radix_sort", "fft1d",
+            "grid_shortest_path", "kernelized_attention", "all_pairs_paths",
+            "transformer_residual_block", "gated_transformer_block",
+        )
+        self.assertEqual(len(task_ids), 38)
+        for task_id in task_ids:
+            with self.subTest(task=task_id):
+                source = model_solution_for(task_id, "cute")
+                self.assertNotIn("KF_TEACHING_REFERENCE", source)
+                self.assertNotIn("TODO", source)
+                result = execute_runtime(task_id, source, "cute")
+                self.assertTrue(result["success"], result)
+
+    def test_cute_sigmoid_uses_stable_sign_branches(self) -> None:
+        source = model_solution_for("sigmoid_kernel", "cute")
+        self.assertIn("if x[global_x] >= 0.0", source)
+        self.assertIn("cute.exp(x[global_x]) /", source)
+        result = execute_runtime("sigmoid_kernel", source, "cute")
+        self.assertTrue(result["success"], result)
+
     def test_cute_matrix_power_uses_exponentiation_by_squaring(self) -> None:
         source = model_solution_for("integer_matrix_power", "cute")
 
@@ -65,7 +98,7 @@ class DialectModelSolutionTests(unittest.TestCase):
             "fixed_window_max_sum": "cutlass.Float32(total)",
             "groupwise_dequant": "cutlass.Float32(values[global_x] - zeros[",
             "int4_weight_matmul": "cutlass.Float32(weight)",
-            "quantized_cache_attention": "cutlass.Float32(buffer_keys[",
+            "quantized_cache_attention": "cutlass.Float32(keys[",
         }
         for task_id, fragment in expected_casts.items():
             with self.subTest(task=task_id):
@@ -100,16 +133,19 @@ class DialectModelSolutionTests(unittest.TestCase):
                 }
                 self.assertTrue(calls.isdisjoint(forbidden_calls), calls & forbidden_calls)
 
-    def test_cute_attention_launch_has_single_logical_z_owner(self) -> None:
+    def test_cute_attention_scores_are_built_once_and_reused(self) -> None:
         for task_id in (
             "dense_attention", "causal_attention", "sliding_attention",
             "decayed_causal_attention", "sink_augmented_attention",
         ):
             with self.subTest(task=task_id):
-                launch = model_solution_for(task_id, "cute").split(".launch(grid=", 1)[1]
-                self.assertIn("((1) + 0) // 1", launch)
-                self.assertNotIn("sink_count) +", launch)
-                self.assertNotIn("window) +", launch)
+                source = model_solution_for(task_id, "cute")
+                self.assertIn("def build_attention_scores(", source)
+                self.assertIn("scratch_scores", source)
+                self.assertIn("def reduce_attention_max(", source)
+                self.assertIn("def apply_attention_values(", source)
+                self.assertGreaterEqual(source.count(".launch("), 5)
+                self.assertNotIn("KF_TEACHING_REFERENCE", source)
 
     def test_cute_reductions_use_cooperative_strided_ctas(self) -> None:
         for task_id in (
@@ -126,27 +162,32 @@ class DialectModelSolutionTests(unittest.TestCase):
                 )
                 self.assertNotIn("for global_x in range", source)
 
-    def test_cute_rowwise_and_teaching_reference_markers(self) -> None:
+    def test_cute_rowwise_reductions_are_cooperative_candidates(self) -> None:
         for task_id in ("row_softmax", "layer_norm", "rms_norm", "residual_rms_fusion"):
             with self.subTest(task=task_id):
                 source = model_solution_for(task_id, "cute")
                 self.assertNotIn("cute.local_tile", source)
-                self.assertIn("out[row * cols + col]", source)
+                self.assertIn("out[index] =", source)
                 self.assertIn("block=(128, 1, 1)", source)
-                self.assertIn("KF_TEACHING_REFERENCE", source)
-        for task_id in ("inclusive_scan", "dense_attention", "sparse_matvec"):
-            with self.subTest(task=task_id):
-                self.assertIn(
-                    "KF_TEACHING_REFERENCE",
-                    model_solution_for(task_id, "cute"),
-                )
+                self.assertIn("scratch_", source)
+                self.assertNotIn("KF_TEACHING_REFERENCE", source)
+
+        scan_source = model_solution_for("inclusive_scan", "cute")
+        self.assertIn("scratch_scan", scan_source)
+        self.assertGreaterEqual(scan_source.count(".launch("), 4)
+        self.assertNotIn("KF_TEACHING_REFERENCE", scan_source)
+
+        # Sparse matvec remains a deliberately readable thread-per-row plan.
+        self.assertIn("KF_TEACHING_REFERENCE", model_solution_for("sparse_matvec", "cute"))
 
     def test_high_impact_jax_references_use_compiled_primitives(self) -> None:
         expected_primitives = {
+            "parallel_sort": "jax.lax.fori_loop",
             "histogram": "jax.ops.segment_sum",
             "conv1d": "jax.lax.conv_general_dilated",
             "conv2d": "jax.lax.conv_general_dilated",
             "conv3d": "jax.lax.conv_general_dilated",
+            "sliding_attention": "local_key = key[neighbor]",
             "sparse_matvec": "jax.ops.segment_sum",
             "gaussian_blur2d": "jax.lax.conv_general_dilated",
             "int8_matmul": "astype(xp.int8)",
@@ -155,12 +196,15 @@ class DialectModelSolutionTests(unittest.TestCase):
             "expert_router": "jax.lax.top_k",
             "segmented_exclusive_scan": "jax.lax.scan",
             "sparse_dense_product": "jax.ops.segment_sum",
+            "merge_sorted_buffers": "xp.searchsorted",
             "decimal_digit_adder": "jax.lax.scan",
             "linear_recurrence": "jax.lax.scan",
             "causal_depthwise_filter": "jax.lax.conv_general_dilated",
             "selective_state_scan": "jax.lax.scan",
             "gae_reverse_scan": "jax.lax.scan",
             "grid_shortest_path": "jax.lax.while_loop",
+            "sink_augmented_attention": "selected_key = key[candidate]",
+            "unsigned_radix_sort": "jax.lax.fori_loop",
             "all_pairs_paths": "jax.lax.fori_loop",
             "transformer_residual_block": "constant_row = xp.all(offset == 0",
         }
@@ -175,14 +219,88 @@ class DialectModelSolutionTests(unittest.TestCase):
 
     def test_jax_overrides_pass_compatibility_cases(self) -> None:
         task_ids = (
-            "histogram", "conv1d", "blur1d", "conv2d", "conv3d", "gaussian_blur2d",
+            "parallel_sort", "histogram", "conv1d", "blur1d", "conv2d", "conv3d",
+            "sliding_attention", "sparse_matvec", "gaussian_blur2d",
             "int8_matmul", "top_k", "expert_router", "unsigned_radix_sort",
+            "merge_sorted_buffers", "sparse_dense_product", "sink_augmented_attention",
             "grid_shortest_path", "layer_norm", "transformer_residual_block",
         )
         for task_id in task_ids:
             with self.subTest(task=task_id):
                 source = model_solution_for(task_id, "jax")
                 result = execute_runtime(task_id, source, "jax")
+                self.assertTrue(result["success"], result)
+
+    def test_jax_must_rewrites_preserve_structural_complexity(self) -> None:
+        sources = {
+            task_id: model_solution_for(task_id, "jax")
+            for task_id in (
+                "parallel_sort", "sliding_attention", "sparse_matvec",
+                "merge_sorted_buffers", "sparse_dense_product",
+                "sink_augmented_attention", "unsigned_radix_sort",
+                "grid_shortest_path",
+            )
+        }
+
+        self.assertNotIn("xp.sort", sources["parallel_sort"])
+        self.assertIn("xp.uint32(0x80000000)", sources["parallel_sort"])
+        self.assertNotIn("query @ key.T", sources["sliding_attention"])
+        self.assertIn("xp.arange(-window, window + 1)", sources["sliding_attention"])
+        for task_id in ("sparse_matvec", "sparse_dense_product"):
+            self.assertNotIn("xp.searchsorted", sources[task_id])
+            self.assertIn("boundary_count", sources[task_id])
+        self.assertNotIn("xp.sort", sources["merge_sorted_buffers"])
+        self.assertIn("side='left'", sources["merge_sorted_buffers"])
+        self.assertIn("side='right'", sources["merge_sorted_buffers"])
+        self.assertNotIn("query @ key.T", sources["sink_augmented_attention"])
+        self.assertIn("recent_index >= sink_count", sources["sink_augmented_attention"])
+        self.assertNotIn("xp.sort", sources["unsigned_radix_sort"])
+        self.assertIn("jax.lax.fori_loop(0, 32", sources["unsigned_radix_sort"])
+        self.assertNotIn("xp.pad", sources["grid_shortest_path"])
+        self.assertIn("dynamic_update_index_in_dim", sources["grid_shortest_path"])
+
+    def test_jax_must_rewrites_cover_radix_sparse_and_graph_edges(self) -> None:
+        signed = [-2147483648, 2147483647, -1, 0, -2147483648, 1]
+        unsigned = [4294967295, 0, 2147483648, 1, 4294967294]
+        cases = {
+            "parallel_sort": _case(
+                "Signed radix boundaries",
+                {"x": signed, "out": [0] * len(signed)},
+                {"n": len(signed)}, {"out": sorted(signed)}, (len(signed),),
+            ),
+            "unsigned_radix_sort": _case(
+                "Unsigned radix boundaries",
+                {"x": unsigned, "out": [0] * len(unsigned)},
+                {"n": len(unsigned)}, {"out": sorted(unsigned)}, (len(unsigned),),
+            ),
+            "sparse_matvec": _case(
+                "CSR with leading interior and trailing empty rows",
+                {
+                    "row_ptr": [0, 0, 2, 2, 3, 3],
+                    "col_idx": [0, 1, 0],
+                    "values": [2.0, 3.0, -1.0],
+                    "vector": [4.0, 5.0],
+                    "out": [0.0] * 5,
+                },
+                {"rows": 5}, {"out": [0.0, 23.0, 0.0, -4.0, 0.0]}, (5,),
+            ),
+            "merge_sorted_buffers": _case(
+                "Duplicate values span both inputs",
+                {"a": [1, 1, 3], "b": [1, 1, 2], "out": [0] * 6},
+                {"m": 3, "n": 3}, {"out": [1, 1, 1, 1, 2, 3]}, (6,),
+            ),
+            "grid_shortest_path": _case(
+                "Blocked one-row grid",
+                {"grid": [0, 0, 1, 0, 0], "distances": [99] * 5},
+                {"rows": 1, "cols": 5, "source": 0, "infinity": 99},
+                {"distances": [0, 1, 99, 99, 99]}, (5,),
+            ),
+        }
+        for task_id, case in cases.items():
+            with self.subTest(task=task_id):
+                result = execute_jax_compat_code(
+                    model_solution_for(task_id, "jax"), [case]
+                )
                 self.assertTrue(result["success"], result)
 
     def test_jax_histogram_has_static_shape_and_integer_counts(self) -> None:

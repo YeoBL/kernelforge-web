@@ -10,6 +10,11 @@ from types import SimpleNamespace
 from typing import Any, Mapping, Sequence
 
 from gpu_judge.engine import SimBuffer, TraceState, _values_close
+from gpu_judge.runtimes.cute_workspaces import (
+    workspace_elements,
+    workspace_is_integer,
+    workspace_names,
+)
 
 
 class CuteCompatibilityError(ValueError):
@@ -47,6 +52,12 @@ class _Arch:
     def atomic_fmax(pointer: Any, value: Any, **_: Any) -> Any:
         previous = pointer[0]
         pointer[0] = max(previous, value)
+        return previous
+
+    @staticmethod
+    def atomic_min(pointer: Any, value: Any, **_: Any) -> Any:
+        previous = pointer[0]
+        pointer[0] = min(previous, value)
         return previous
 
 
@@ -207,6 +218,7 @@ class _FakeCute:
 class _FakeCutlass(SimpleNamespace):
     Int32 = int
     Int64 = int
+    Uint32 = int
     Float32 = float
     Float64 = float
     Boolean = bool
@@ -288,13 +300,13 @@ def execute_cute_compat(
     for case in cases:
         trace = TraceState()
         buffers = {name: SimBuffer(name, copy.deepcopy(values), trace) for name, values in case["buffers"].items()}
-        if task_id == "integer_matrix_power":
-            scratch_elements = int(case["params"]["n"]) ** 2
-            for scratch_name in ("scratch_base", "scratch_result"):
-                if scratch_name in names:
-                    buffers[scratch_name] = SimBuffer(
-                        scratch_name, [0.0] * scratch_elements, trace
-                    )
+        for scratch_name in workspace_names(names):
+            fill = 0 if workspace_is_integer(scratch_name, case) else 0.0
+            buffers[scratch_name] = SimBuffer(
+                scratch_name,
+                [fill] * workspace_elements(task_id, scratch_name, case),
+                trace,
+            )
         tensor_arguments = {
             name: _TensorArgument(buffer) for name, buffer in buffers.items()
         }

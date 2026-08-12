@@ -59,6 +59,32 @@ def _dynamic_slice_in_dim(
     return array[tuple(slices)]
 
 
+def _dynamic_index_in_dim(
+    operand: Any,
+    index: int,
+    *,
+    axis: int = 0,
+    keepdims: bool = True,
+) -> Any:
+    array = np.asarray(operand)
+    selected = np.take(array, int(index), axis=int(axis))
+    return np.expand_dims(selected, axis=int(axis)) if keepdims else selected
+
+
+def _dynamic_update_index_in_dim(
+    operand: Any,
+    update: Any,
+    index: int,
+    *,
+    axis: int = 0,
+) -> np.ndarray:
+    result = np.array(operand, copy=True)
+    slices = [slice(None)] * result.ndim
+    slices[int(axis)] = int(index)
+    result[tuple(slices)] = np.asarray(update)
+    return result
+
+
 def _scan(
     body: Callable[[Any, Any], tuple[Any, Any]],
     initial: Any,
@@ -205,6 +231,8 @@ JAX_FACADE = _JaxFacade(
         select=lambda pred, on_true, on_false: np.where(pred, on_true, on_false),
         fori_loop=_fori_loop,
         dynamic_slice_in_dim=_dynamic_slice_in_dim,
+        dynamic_index_in_dim=_dynamic_index_in_dim,
+        dynamic_update_index_in_dim=_dynamic_update_index_in_dim,
         scan=_scan,
         while_loop=_while_loop,
         top_k=_top_k,
