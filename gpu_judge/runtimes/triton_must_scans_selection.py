@@ -270,31 +270,41 @@ def solve(buffers, params):
 
 def _merge() -> str:
     return _IMPORTS + r"""@triton.jit
-def merge_path_kernel(a, b, out, m, n, STEPS: tl.constexpr, BLOCK: tl.constexpr):
-    diagonals = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    total = m + n
-    mask = diagonals < total
-    low = tl.maximum(0, diagonals - n)
-    high = tl.minimum(diagonals, m)
+def merge_rank_kernel(source, other, out, count, other_count,
+                      UPPER_BOUND: tl.constexpr, STEPS: tl.constexpr,
+                      BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < count
+    value = tl.load(source + offsets, mask=mask, other=0)
+    low = tl.zeros((BLOCK,), tl.int32)
+    high = other_count + tl.zeros((BLOCK,), tl.int32)
     for iteration in tl.static_range(0, STEPS):
+        searching = low < high
         middle = (low + high) // 2
-        from_b = diagonals - middle - 1
-        left = tl.load(a + middle, mask=mask & (middle < m), other=float("inf"))
-        right = tl.load(b + from_b, mask=mask & (from_b >= 0) & (from_b < n), other=-0x7FFFFFFFFFFFFFFF)
-        move_right = left <= right
-        low = tl.where(move_right, middle + 1, low)
-        high = tl.where(move_right, high, middle)
-    from_a = low
-    from_b = diagonals - low
-    a_value = tl.load(a + from_a, mask=mask & (from_a < m), other=0x7FFFFFFFFFFFFFFF)
-    b_value = tl.load(b + from_b, mask=mask & (from_b < n), other=0x7FFFFFFFFFFFFFFF)
-    tl.store(out + diagonals, tl.minimum(a_value, b_value), mask=mask)
+        candidate = tl.load(other + middle, mask=mask & searching, other=0)
+        if UPPER_BOUND:
+            move_right = candidate <= value
+        else:
+            move_right = candidate < value
+        low = tl.where(searching & move_right, middle + 1, low)
+        high = tl.where(searching & ~move_right, middle, high)
+    tl.store(out + offsets + low, value, mask=mask)
 
 def solve(buffers, params):
     block = 256
-    total = params["m"] + params["n"]
     steps = (max(params["m"], params["n"]) + 1).bit_length()
-    merge_path_kernel[(triton.cdiv(total, block),)](buffers["a"], buffers["b"], buffers["out"], params["m"], params["n"], STEPS=steps, BLOCK=block)
+    if params["m"]:
+        # A precedes B for equal keys: rank A by lower_bound(B, value).
+        merge_rank_kernel[(triton.cdiv(params["m"], block),)](
+            buffers["a"], buffers["b"], buffers["out"], params["m"], params["n"],
+            UPPER_BOUND=False, STEPS=steps, BLOCK=block,
+        )
+    if params["n"]:
+        # B follows A for equal keys: rank B by upper_bound(A, value).
+        merge_rank_kernel[(triton.cdiv(params["n"], block),)](
+            buffers["b"], buffers["a"], buffers["out"], params["n"], params["m"],
+            UPPER_BOUND=True, STEPS=steps, BLOCK=block,
+        )
 """
 
 

@@ -1451,7 +1451,7 @@ _CUDA_COMPLEXITY_OVERRIDES = {
     "max_window_sum": "O(n) via prefix sums",
     "moe_topk": "O(tokens × topk × experts) for repeated selection",
     "parallel_merge": "O(m + n)",
-    "segmented_scan": "O(n) work via segmented prefix scan",
+    "segmented_scan": "O(n × log n) work via segmented prefix scan",
     "top_p": "O(n × log n) for stable sorting",
 }
 
@@ -1775,7 +1775,10 @@ __global__ void apply_scores({signature}, const float* scores) {{
     for (int key = local; key < {keys}; key += 256) maximum = max(maximum, scores[start + key]);
     partial[local] = maximum; __syncthreads();
     for (int stride = 128; stride; stride >>= 1) {{ if (local < stride) partial[local] = max(partial[local], partial[local + stride]); __syncthreads(); }}
-    maximum = partial[0]; float sum = 0.0f;
+    maximum = partial[0];
+    // Every lane must capture the maximum before partial[] is reused for sums.
+    __syncthreads();
+    float sum = 0.0f;
     for (int key = local; key < {keys}; key += 256) sum += exp(scores[start + key] - maximum);
     partial[local] = sum; __syncthreads();
     for (int stride = 128; stride; stride >>= 1) {{ if (local < stride) partial[local] += partial[local + stride]; __syncthreads(); }}
@@ -1812,12 +1815,15 @@ def _cooperative_norm_program(declarations: list[str], complexity: str, time_lim
         count, idx, grid = "cpg*spatial", "(batch_index*channels+first+i/spatial)*spatial+i%spatial", "groups,batch,1"
         load, write = "x[index]", "(x[index]-mean)*scale*gamma[first+i/spatial]+beta[first+i/spatial]"
     rms = operation == "fused_residual_rms"
+    phase_barrier = '''
+    // Preserve the completed statistic until every lane has copied it.
+    __syncthreads();''' if not rms else ""
     return f'''{_program_header(complexity,time_limit_ms,"One block cooperatively normalizes each independent group.")}
 __global__ void kernel({signature}) {{
     __shared__ float part[256]; const int local=int(threadIdx.x); {setup} const int count={count};
     float sum=0.0f; for(int i=local;i<count;i+=256){{const int index={idx}; const float v={load}; sum += {'v*v' if rms else 'v'};}}
     part[local]=sum; __syncthreads(); for(int s=128;s;s>>=1){{if(local<s)part[local]+=part[local+s];__syncthreads();}}
-    const float mean={'0.0f' if rms else 'part[0]/count'};
+    const float mean={'0.0f' if rms else 'part[0]/count'};{phase_barrier}
     {'float variance=0.0f; for(int i=local;i<count;i+=256){const int index='+idx+';const float d=('+load+')-mean;variance+=d*d;} part[local]=variance;__syncthreads();for(int s=128;s;s>>=1){if(local<s)part[local]+=part[local+s];__syncthreads();}' if not rms else ''}
     const float scale=rsqrt(part[0]/count+eps); for(int i=local;i<count;i+=256){{const int index={idx};out[index]={write};}}
 }}
@@ -1875,6 +1881,179 @@ def _thrust_collective_program(declarations:list[str],complexity:str,time_limit_
     return f'''{header}
 {helpers}
 extern "C" void solve({signature}){{{body}cudaDeviceSynchronize();}}
+'''
+
+
+def _nucleus_program(declarations: list[str], complexity: str, time_limit_ms: float) -> str:
+    """Stable device bitonic sort plus a parallel prefix, without template-heavy libraries."""
+    signature = ", ".join(declarations)
+    return f'''{_program_header(complexity, time_limit_ms, "A stable bitonic ordering and parallel prefix identify the nucleus without quadratic ranking.")}
+__global__ void nucleus_initialize(
+    const float* probabilities, float* sorted, int* indices, int size, int n
+) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < size) {{
+        sorted[index] = index < n ? probabilities[index] : -CUDART_INF_F;
+        indices[index] = index;
+    }}
+}}
+
+__global__ void nucleus_bitonic_step(float* values, int* indices, int size, int j, int k) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    const int partner = index ^ j;
+    if (index >= size || partner <= index) return;
+    const float left_value = values[index];
+    const float right_value = values[partner];
+    const int left_index = indices[index];
+    const int right_index = indices[partner];
+    // Desired order is probability descending, then original index ascending.
+    const bool left_after_right = left_value < right_value
+        || (left_value == right_value && left_index > right_index);
+    const bool first_half = (index & k) == 0;
+    if ((first_half && left_after_right) || (!first_half && !left_after_right)) {{
+        values[index] = right_value;
+        values[partner] = left_value;
+        indices[index] = right_index;
+        indices[partner] = left_index;
+    }}
+}}
+
+__global__ void nucleus_scan_step(
+    const float* input, float* output, int n, int offset
+) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < n) output[index] = input[index] + (index >= offset ? input[index - offset] : 0.0f);
+}}
+
+__global__ void nucleus_finish(
+    const float* sorted, const int* indices, const float* prefix,
+    float* out, int n, float threshold
+) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < n) {{
+        const float before = index == 0 ? 0.0f : prefix[index - 1];
+        out[indices[index]] = before < threshold ? sorted[index] : 0.0f;
+    }}
+}}
+
+extern "C" void solve({signature}) {{
+    static float* sorted = nullptr;
+    static float* prefix_a = nullptr;
+    static float* prefix_b = nullptr;
+    static int* indices = nullptr;
+    static size_t capacity = 0;
+    int size = 1;
+    while (size < n) size <<= 1;
+    if (size_t(size) > capacity) {{
+        if (sorted) cudaFree(sorted);
+        if (prefix_a) cudaFree(prefix_a);
+        if (prefix_b) cudaFree(prefix_b);
+        if (indices) cudaFree(indices);
+        if (cudaMalloc(reinterpret_cast<void**>(&sorted), size_t(size) * sizeof(float)) != cudaSuccess) return;
+        if (cudaMalloc(reinterpret_cast<void**>(&prefix_a), size_t(n) * sizeof(float)) != cudaSuccess) return;
+        if (cudaMalloc(reinterpret_cast<void**>(&prefix_b), size_t(n) * sizeof(float)) != cudaSuccess) return;
+        if (cudaMalloc(reinterpret_cast<void**>(&indices), size_t(size) * sizeof(int)) != cudaSuccess) return;
+        capacity = size_t(size);
+    }}
+    const dim3 threads(256, 1, 1);
+    const dim3 sort_grid((size + 255) / 256, 1, 1);
+    nucleus_initialize<<<sort_grid, threads>>>(probabilities, sorted, indices, size, n);
+    for (int k = 2; k <= size; k <<= 1) {{
+        for (int j = k >> 1; j > 0; j >>= 1) {{
+            nucleus_bitonic_step<<<sort_grid, threads>>>(sorted, indices, size, j, k);
+        }}
+    }}
+    cudaMemcpy(prefix_a, sorted, size_t(n) * sizeof(float), cudaMemcpyDeviceToDevice);
+    const dim3 value_grid((n + 255) / 256, 1, 1);
+    float* input = prefix_a;
+    float* output = prefix_b;
+    for (int offset = 1; offset < n; offset <<= 1) {{
+        nucleus_scan_step<<<value_grid, threads>>>(input, output, n, offset);
+        float* temporary = input;
+        input = output;
+        output = temporary;
+    }}
+    nucleus_finish<<<value_grid, threads>>>(sorted, indices, input, out, n, threshold);
+    cudaDeviceSynchronize();
+}}
+'''
+
+
+def _segmented_scan_program(
+    declarations: list[str], complexity: str, time_limit_ms: float
+) -> str:
+    signature = ", ".join(declarations)
+    return f'''{_program_header(complexity, time_limit_ms, "An associative segmented prefix propagates values and segment boundaries in parallel.")}
+__global__ void segmented_initialize(
+    const int* values, const int* starts, int* scan_values, int* flags, int n
+) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < n) {{
+        scan_values[index] = values[index];
+        flags[index] = index == 0 || starts[index];
+    }}
+}}
+
+__global__ void segmented_step(
+    const int* input_values, const int* input_flags,
+    int* output_values, int* output_flags, int n, int offset
+) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < n) {{
+        const int right_flag = input_flags[index];
+        output_values[index] = index >= offset && !right_flag
+            ? input_values[index - offset] + input_values[index]
+            : input_values[index];
+        output_flags[index] = right_flag
+            || (index >= offset && input_flags[index - offset]);
+    }}
+}}
+
+__global__ void segmented_finish(
+    const int* inclusive, const int* starts, int* out, int n
+) {{
+    const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index < n) out[index] = index == 0 || starts[index] ? 0 : inclusive[index - 1];
+}}
+
+extern "C" void solve({signature}) {{
+    static int* values_a = nullptr;
+    static int* values_b = nullptr;
+    static int* flags_a = nullptr;
+    static int* flags_b = nullptr;
+    static size_t capacity = 0;
+    if (size_t(n) > capacity) {{
+        if (values_a) cudaFree(values_a);
+        if (values_b) cudaFree(values_b);
+        if (flags_a) cudaFree(flags_a);
+        if (flags_b) cudaFree(flags_b);
+        if (cudaMalloc(reinterpret_cast<void**>(&values_a), size_t(n) * sizeof(int)) != cudaSuccess) return;
+        if (cudaMalloc(reinterpret_cast<void**>(&values_b), size_t(n) * sizeof(int)) != cudaSuccess) return;
+        if (cudaMalloc(reinterpret_cast<void**>(&flags_a), size_t(n) * sizeof(int)) != cudaSuccess) return;
+        if (cudaMalloc(reinterpret_cast<void**>(&flags_b), size_t(n) * sizeof(int)) != cudaSuccess) return;
+        capacity = size_t(n);
+    }}
+    const dim3 threads(256, 1, 1);
+    const dim3 grid((n + 255) / 256, 1, 1);
+    segmented_initialize<<<grid, threads>>>(values, starts, values_a, flags_a, n);
+    int* input_values = values_a;
+    int* output_values = values_b;
+    int* input_flags = flags_a;
+    int* output_flags = flags_b;
+    for (int offset = 1; offset < n; offset <<= 1) {{
+        segmented_step<<<grid, threads>>>(
+            input_values, input_flags, output_values, output_flags, n, offset
+        );
+        int* temporary = input_values;
+        input_values = output_values;
+        output_values = temporary;
+        temporary = input_flags;
+        input_flags = output_flags;
+        output_flags = temporary;
+    }}
+    segmented_finish<<<grid, threads>>>(input_values, starts, out, n);
+    cudaDeviceSynchronize();
+}}
 '''
 
 
@@ -3529,7 +3708,11 @@ def model_cuda_code(task_id: str) -> str:
         return _factorized_program(declarations, performance.complexity, performance.time_limit_ms, spec.operation)
     if spec.operation in {"linear_recurrence", "ssm_scan", "gae"}:
         return _recurrent_scan_program(declarations, performance.complexity, performance.time_limit_ms, spec.operation)
-    if spec.operation in {"parallel_merge", "segmented_scan", "top_p"}:
+    if spec.operation == "top_p":
+        return _nucleus_program(declarations, performance.complexity, performance.time_limit_ms)
+    if spec.operation == "segmented_scan":
+        return _segmented_scan_program(declarations, performance.complexity, performance.time_limit_ms)
+    if spec.operation == "parallel_merge":
         return _thrust_collective_program(declarations, performance.complexity, performance.time_limit_ms, spec.operation)
     if spec.operation == "moe_topk":
         return _router_program(declarations, performance.complexity, performance.time_limit_ms)

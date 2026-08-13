@@ -306,6 +306,23 @@ def _attention_program(kind: str) -> str:
         f"cutlass.Float32({v_name}[{value_index}]) * value_scale"
         if kind == "quantized" else f"{v_name}[{value_index}]"
     )
+    head_partitioned = kind in {"gqa", "mha", "mhca"}
+    query_extent = "seq" if kind == "gqa" else "queries"
+    if head_partitioned:
+        # Flatten (head, query) into Y.  Native CuTe's dynamic 3-D launch path
+        # produced incorrect head selection for transformed fixtures, while
+        # this equivalent 2-D mapping is also simpler and fully coalesced.
+        attention_coordinates = f'''row = block_y * block_dim_y + thread_y
+    head = row // {query_extent}
+    query_position = row - head * {query_extent}'''
+        grid_rows = rows
+        grid_heads = "1"
+    else:
+        attention_coordinates = f'''query_position = block_y * block_dim_y + thread_y
+    head = block_z
+    row = head * {rows} + query_position'''
+        grid_rows = "seq" if kind not in {"mha", "mhca"} else "queries"
+        grid_heads = "1"
     return f'''import cutlass
 import cutlass.cute as cute
 
@@ -334,9 +351,7 @@ def build_attention_scores(
     block_x, block_y, block_z = cute.arch.block_idx()
     block_dim_x, block_dim_y, _ = cute.arch.block_dim()
     key = block_x * block_dim_x + thread_x
-    query_position = block_y * block_dim_y + thread_y
-    head = block_z
-    row = head * {('seq' if kind == 'gqa' else 'queries' if kind in {'mha', 'mhca'} else rows)} + query_position
+    {attention_coordinates}
     if row < {rows} and key < {key_count}:
         if {allowed}:
             score = cutlass.Float32(0.0)
@@ -396,9 +411,7 @@ def apply_attention_values(
     block_x, block_y, block_z = cute.arch.block_idx()
     block_dim_x, block_dim_y, _ = cute.arch.block_dim()
     feature = block_x * block_dim_x + thread_x
-    query_position = block_y * block_dim_y + thread_y
-    head = block_z
-    row = head * {('seq' if kind == 'gqa' else 'queries' if kind in {'mha', 'mhca'} else rows)} + query_position
+    {attention_coordinates}
     if row < {rows} and feature < {output_dim}:
         total = cutlass.Float32(0.0)
         for key in range({key_count}):
@@ -420,8 +433,8 @@ def solve(
     # reuse them for stable softmax before output features blend values.
     row_count = {rows}
     key_count = {key_count}
-    score_grid = ((key_count + 15) // 16, ({'seq' if kind not in {'mha', 'mhca'} else 'queries'} + 7) // 8, {('heads' if kind in {'gqa', 'mha', 'mhca'} else '1')})
-    output_grid = (({output_dim} + 15) // 16, ({'seq' if kind not in {'mha', 'mhca'} else 'queries'} + 7) // 8, {('heads' if kind in {'gqa', 'mha', 'mhca'} else '1')})
+    score_grid = ((key_count + 15) // 16, ({grid_rows} + 7) // 8, {grid_heads})
+    output_grid = (({output_dim} + 15) // 16, ({grid_rows} + 7) // 8, {grid_heads})
     init_grid = ((row_count + 127) // 128, 1, 1)
     initialize_attention_rows(scratch_max, scratch_sum, row_count).launch(
         grid=init_grid, block=(128, 1, 1)

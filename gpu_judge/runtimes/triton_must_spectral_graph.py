@@ -180,7 +180,11 @@ def bfs_expand(grid, distances, current_frontier, next_frontier, counts,
     open_cell = tl.load(grid + safe_neighbors, mask=valid, other=1) == 0
     previous = tl.atomic_min(distances + safe_neighbors, next_distance, mask=valid & open_cell)
     discovered = valid & open_cell & (previous == infinity)
-    positions = tl.atomic_add(counts + 1, 1, mask=discovered)
+    # Give every candidate lane a pointer, even though all lanes atomically
+    # reserve from the same scalar counter. Triton requires block values to be
+    # stored through a block-shaped pointer expression.
+    counter_pointers = counts + 1 + tl.zeros((BLOCK,), tl.int32)
+    positions = tl.atomic_add(counter_pointers, 1, mask=discovered)
     tl.store(next_frontier + positions, neighbors, mask=discovered)
 
 def solve(buffers, params):

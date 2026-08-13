@@ -178,8 +178,7 @@ def scatter_i64(keys: cute.Tensor, flags: cute.Tensor, destination: cute.Tensor,
     index = bx * bdx + tx
     if index < n:
         zero_total = flags[n - 1]
-        zero_before = flags[index] - 1 if flags[index] > (flags[index - 1] if index > 0 else 0) else flags[index]
-        previous = flags[index - 1] if index > 0 else 0
+        previous = flags[index - 1] if index > 0 else cutlass.Int64(0)
         if flags[index] > previous:
             destination[flags[index] - 1] = keys[index]
         else:
@@ -194,7 +193,7 @@ def scatter_u32(keys: cute.Tensor, flags: cute.Tensor, destination: cute.Tensor,
     index = bx * bdx + tx
     if index < n:
         zero_total = flags[n - 1]
-        previous = flags[index - 1] if index > 0 else 0
+        previous = flags[index - 1] if index > 0 else cutlass.Int64(0)
         if flags[index] > previous:
             destination[flags[index] - 1] = keys[index]
         else:
@@ -265,7 +264,7 @@ def scatter_positive(x: cute.Tensor, flags: cute.Tensor, out: cute.Tensor, count
     bdx, _, _ = cute.arch.block_dim()
     index = bx * bdx + tx
     if index < n:
-        previous = flags[index - 1] if index > 0 else 0
+        previous = flags[index - 1] if index > 0 else cutlass.Int64(0)
         if flags[index] > previous:
             out[flags[index] - 1] = x[index]
         if index == n - 1:

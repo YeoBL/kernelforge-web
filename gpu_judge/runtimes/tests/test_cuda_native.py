@@ -29,8 +29,15 @@ class NativeCudaHarnessTests(unittest.TestCase):
         unit = build_native_translation_unit(source, cases, "row_softmax")
         self.assertIn("#include <math_constants.h>", unit)
         self.assertIn("CUDART_INF_F", unit)
-        self.assertIn("#include <thrust/scan.h>", unit)
-        self.assertIn("#include <thrust/sort.h>", unit)
+        self.assertNotIn("#include <thrust/scan.h>", unit)
+
+    def test_translation_unit_adds_thrust_only_when_the_source_uses_it(self) -> None:
+        source = model_cuda_code("merge_sorted_buffers")
+        cases = _make_cases(_SPECS_BY_ID["merge_sorted_buffers"])
+        unit = build_native_translation_unit(source, cases, "merge_sorted_buffers")
+
+        self.assertIn("#include <thrust/merge.h>", unit)
+        self.assertIn("thrust::merge", unit)
 
     def test_builds_real_cuda_harness_for_curriculum_starter(self):
         cases = _make_cases(_SPECS_BY_ID["vector_add"])

@@ -35,9 +35,9 @@ class CudaModelSolutionTests(unittest.TestCase):
     def test_rewritten_cuda_sources_expose_parallel_structure(self):
         markers = {
             "fixed_window_max_sum": "thrust::inclusive_scan",
-            "nucleus_filter": "thrust::stable_sort_by_key",
+            "nucleus_filter": "nucleus_bitonic_step",
             "expert_router": "for(int rank=0;rank<topk",
-            "segmented_exclusive_scan": "exclusive_scan_by_key",
+            "segmented_exclusive_scan": "segmented_step",
             "merge_sorted_buffers": "thrust::merge",
             "decimal_digit_adder": "propagate[1024]",
             "multihead_attention": "make_scores",
@@ -47,6 +47,45 @@ class CudaModelSolutionTests(unittest.TestCase):
         for task_id, marker in markers.items():
             with self.subTest(task=task_id):
                 self.assertIn(marker, model_cuda_code(task_id))
+
+    def test_racecheck_reductions_separate_shared_memory_phases(self):
+        attention_tasks = (
+            "alibi_attention", "grouped_query_attention",
+            "decayed_causal_attention", "quantized_cache_attention",
+            "sink_augmented_attention", "multihead_attention",
+            "multihead_cross_attention",
+        )
+        for task_id in attention_tasks:
+            with self.subTest(task=task_id):
+                source = model_cuda_code(task_id)
+                self.assertIn(
+                    "maximum = partial[0];\n"
+                    "    // Every lane must capture the maximum before partial[] is reused for sums.\n"
+                    "    __syncthreads();",
+                    source,
+                )
+
+        normalization_tasks = (
+            "feature_batch_norm", "channel_group_norm", "group_relative_objective",
+        )
+        for task_id in normalization_tasks:
+            with self.subTest(task=task_id):
+                source = model_cuda_code(task_id)
+                self.assertIn(
+                    "// Preserve the completed statistic until every lane has copied it.\n"
+                    "    __syncthreads();",
+                    source,
+                )
+
+    def test_compile_timeout_replacements_avoid_thrust_templates(self):
+        for task_id in (
+            "nucleus_filter", "segmented_exclusive_scan", "low_rank_adapter",
+        ):
+            with self.subTest(task=task_id):
+                source = model_cuda_code(task_id)
+                self.assertNotIn("thrust::", source)
+                unit = build_native_translation_unit(source, _make_cases(_SPECS_BY_ID[task_id]), task_id)
+                self.assertNotIn("#include <thrust/", unit)
 
     def test_exclusive_scan_uses_declared_scratch_intermediate(self):
         source = model_cuda_code("exclusive_scan")

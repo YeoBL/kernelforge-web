@@ -180,6 +180,44 @@ class DialectModelSolutionTests(unittest.TestCase):
         # Sparse matvec remains a deliberately readable thread-per-row plan.
         self.assertIn("KF_TEACHING_REFERENCE", model_solution_for("sparse_matvec", "cute"))
 
+    def test_cute_native_audit_regressions_use_stable_types_and_head_mapping(self) -> None:
+        # CuTe requires conditional branches to join at exactly the same MLIR
+        # type; tensor-loaded Int64 values cannot be paired with Python zero.
+        for task_id in (
+            "stream_compaction", "parallel_sort", "top_k",
+            "unsigned_radix_sort",
+        ):
+            with self.subTest(task=task_id):
+                source = model_solution_for(task_id, "cute")
+                self.assertNotIn("flags[index - 1] if index > 0 else 0", source)
+                self.assertIn(
+                    "flags[index - 1] if index > 0 else cutlass.Int64(0)",
+                    source,
+                )
+
+        # Staged if-regions may only assign an already-defined result.
+        for task_id in ("swiglu_mlp", "gated_transformer_block"):
+            with self.subTest(task=task_id):
+                source = model_solution_for(task_id, "cute")
+                initialization = source.index("sigmoid = cutlass.Float32(0.0)")
+                branch = source.index("if ", initialization)
+                self.assertLess(initialization, branch)
+
+        # Flattening head/query ownership avoids the native dynamic grid.z
+        # misindexing observed by the authoritative correctness audit.
+        for task_id in (
+            "grouped_query_attention", "multihead_attention",
+            "multihead_cross_attention",
+        ):
+            with self.subTest(task=task_id):
+                source = model_solution_for(task_id, "cute")
+                self.assertIn("head = row //", source)
+                self.assertNotIn("head = block_z", source)
+                self.assertIn("score_grid = (", source)
+                self.assertIn(", 1)\n    output_grid", source)
+                result = execute_runtime(task_id, source, "cute")
+                self.assertTrue(result["success"], result)
+
     def test_high_impact_jax_references_use_compiled_primitives(self) -> None:
         expected_primitives = {
             "parallel_sort": "jax.lax.fori_loop",

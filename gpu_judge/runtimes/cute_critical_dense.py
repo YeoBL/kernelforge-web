@@ -217,6 +217,7 @@ def project_gate_and_up(
             value = x[row * model + feature]
             gate_value += value * gate[hidden_index * model + feature]
             up_value += value * up[hidden_index * model + feature]
+        sigmoid = cutlass.Float32(0.0)
         if gate_value >= 0.0:
             sigmoid = 1.0 / (1.0 + cute.exp(-gate_value))
         else:
@@ -561,6 +562,7 @@ def normalize_or_activate(
             scratch_normalized[index] = x[index] / scale
         else:
             value = scratch_mixed[index]
+            sigmoid = cutlass.Float32(0.0)
             if value >= 0.0:
                 sigmoid = 1.0 / (1.0 + cute.exp(-value))
             else:

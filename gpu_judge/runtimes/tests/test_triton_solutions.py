@@ -36,6 +36,23 @@ class AuthoredTritonSolutionTests(unittest.TestCase):
                 self.assertNotIn("KF_TEACHING_REFERENCE", source)
                 self.assertNotIn("KF_SINGLE_PROGRAM", source)
 
+    def test_native_merge_regression_uses_asymmetric_duplicate_ranks(self) -> None:
+        source = triton_solution_for("merge_sorted_buffers")
+        assert source is not None
+        self.assertIn("A precedes B for equal keys", source)
+        self.assertIn("UPPER_BOUND=False", source)
+        self.assertIn("UPPER_BOUND=True", source)
+        result = execute_runtime("merge_sorted_buffers", source, "triton")
+        self.assertTrue(result["success"], result)
+
+    def test_native_grid_frontier_store_uses_block_shaped_counter_pointers(self) -> None:
+        source = triton_solution_for("grid_shortest_path")
+        assert source is not None
+        self.assertIn("counter_pointers = counts + 1 + tl.zeros((BLOCK,), tl.int32)", source)
+        self.assertIn("tl.store(next_frontier + positions, neighbors", source)
+        result = execute_runtime("grid_shortest_path", source, "triton")
+        self.assertTrue(result["success"], result)
+
     def test_every_authored_override_passes_local_compatibility_cases(self) -> None:
         authored = 0
         for spec in _SPECS:
