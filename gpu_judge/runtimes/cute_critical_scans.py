@@ -48,10 +48,9 @@ def scan_chunk_sums(source: cute.Tensor, sums: cute.Tensor, count: cutlass.Int32
     start = chunk * span
     if start < count:
         stop = min(start + span, count)
-        total = cutlass.Int64(0)
-        for index in range(start, stop):
-            total += source[index]
-        sums[chunk] = total
+        # ``source`` has already been scanned within each leaf, so its final
+        # element is the leaf total.  Summing every prefix would overcount.
+        sums[chunk] = source[stop - 1]
 
 
 @cute.kernel
@@ -127,12 +126,12 @@ def solve(x: cute.Tensor, out: cute.Tensor, n: cutlass.Constexpr[int], scratch_s
     copy_i64(x, scratch_scan, n).launch(grid=grid, block=block)
     span = 256
     current = n
-    while current > 1:
+    while cutlass.const_expr(current > 1):
         chunks = (current + span - 1) // span
         inclusive_chunk_scan(scratch_scan, current, span).launch(
             grid=((chunks + 127) // 128, 1, 1), block=block
         )
-        if chunks > 1:
+        if cutlass.const_expr(chunks > 1):
             scan_chunk_sums(scratch_scan, out, current, span).launch(
                 grid=((chunks + 127) // 128, 1, 1), block=block
             )
@@ -229,7 +228,7 @@ def solve({signature}):
     block = (128, 1, 1)
     grid = ((n + 127) // 128, 1, 1)
     copy_i64(x, scratch_keys, n).launch(grid=grid, block=block)
-    for bit in range({bits}):
+    for bit in cutlass.range_constexpr({bits}):
         {flag}(scratch_keys, scratch_flags, n, bit).launch(grid=grid, block=block)
         inclusive_chunk_scan(scratch_flags, n, 256).launch(
             grid=(((n + 255) // 256 + 127) // 128, 1, 1), block=block
@@ -563,10 +562,10 @@ def solve(real: cute.Tensor, imag: cute.Tensor, out_real: cute.Tensor, out_imag:
     grid = ((n + 127) // 128, 1, 1)
     levels = 0
     size = n
-    while size > 1 and size % 2 == 0:
+    while cutlass.const_expr(size > 1 and size % 2 == 0):
         levels += 1
         size = size // 2
-    if size != 1:
+    if cutlass.const_expr(size != 1):
         # The public fixtures include non-powers of two; the large benchmark is radix-2.
         direct_dft(real, imag, out_real, out_imag, n).launch(grid=grid, block=block)
     else:
@@ -574,14 +573,14 @@ def solve(real: cute.Tensor, imag: cute.Tensor, out_real: cute.Tensor, out_imag:
         bit_reverse(scratch_real, scratch_imag, out_real, out_imag, n, levels).launch(grid=grid, block=block)
         width = 2
         use_output = True
-        while width <= n:
-            if use_output:
+        while cutlass.const_expr(width <= n):
+            if cutlass.const_expr(use_output):
                 butterfly(out_real, out_imag, scratch_real, scratch_imag, n, width).launch(grid=grid, block=block)
             else:
                 butterfly(scratch_real, scratch_imag, out_real, out_imag, n, width).launch(grid=grid, block=block)
             use_output = not use_output
             width = width * 2
-        if not use_output:
+        if cutlass.const_expr(not use_output):
             copy_complex(scratch_real, scratch_imag, out_real, out_imag, n).launch(grid=grid, block=block)
 '''
 
@@ -641,7 +640,7 @@ def solve(grid: cute.Tensor, distances: cute.Tensor, rows: cutlass.Constexpr[int
     block = (128, 1, 1)
     initialize_frontier(grid, distances, scratch_frontier, scratch_next, count, source, infinity).launch(grid=launch_grid, block=block)
     # At most V-1 breadth levels; every level processes all cells in parallel.
-    for level in range(count - 1):
+    for level in cutlass.range_constexpr(count - 1):
         expand_frontier(grid, distances, scratch_frontier, scratch_next, rows, cols, level, infinity).launch(grid=launch_grid, block=block)
         copy_frontier(scratch_next, scratch_frontier, count).launch(grid=launch_grid, block=block)
 '''
@@ -680,7 +679,7 @@ def solve(weights: cute.Tensor, out: cute.Tensor, n: cutlass.Constexpr[int]):
     count = n * n
     copy_matrix(weights, out, count).launch(grid=((count + 127) // 128, 1, 1), block=(128, 1, 1))
     # Kernel boundaries provide the required global barrier between k phases.
-    for middle in range(n):
+    for middle in cutlass.range_constexpr(n):
         floyd_phase(out, n, middle).launch(grid=((n + 15) // 16, (n + 15) // 16, 1), block=(16, 16, 1))
 '''
 

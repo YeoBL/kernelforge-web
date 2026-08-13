@@ -233,6 +233,8 @@ class _FakeCutlass(SimpleNamespace):
     def min(left: Any, right: Any) -> Any: return min(left, right)
     @staticmethod
     def const_expr(value: Any) -> Any: return value
+    @staticmethod
+    def range_constexpr(*args: int) -> range: return range(*args)
 
 
 _SAFE_BUILTINS = {

@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 
 from gpu_judge.engine import _SPECS_BY_ID
+from gpu_judge.runtimes.cute_compat import execute_cute_compat
 from gpu_judge.runtimes.cute_critical_scans import authored_program
 from gpu_judge.runtimes.model_solutions import model_solution_for
 from gpu_judge.runtimes.registry import execute_runtime
@@ -17,6 +18,18 @@ TASK_IDS = (
 
 
 class CuteCriticalScansTests(unittest.TestCase):
+    @staticmethod
+    def _case(*, name, buffers, params, expected):
+        return {
+            "name": name,
+            "buffers": buffers,
+            "params": params,
+            "expected": expected,
+            "grid": (1, 1, 1),
+            "block": (1, 1, 1),
+            "logical": (1, 1, 1),
+        }
+
     def test_every_owned_operation_has_a_complete_performance_source(self) -> None:
         for task_id in TASK_IDS:
             operation = _SPECS_BY_ID[task_id].operation
@@ -42,10 +55,55 @@ class CuteCriticalScansTests(unittest.TestCase):
         fft = authored_program("fft1d") or ""
         graph = authored_program("apsp") or ""
         self.assertIn("scan_chunk_sums", scan)
-        self.assertIn("for bit in range(32)", sort)
+        self.assertIn("for bit in cutlass.range_constexpr(32)", sort)
         self.assertIn("butterfly", fft)
-        self.assertIn("for middle in range(n)", graph)
+        self.assertIn("for middle in cutlass.range_constexpr(n)", graph)
         self.assertIn("block=(16, 16, 1)", graph)
+
+    def test_scan_and_sort_cross_a_chunk_boundary(self) -> None:
+        n = 513
+        scan_case = self._case(
+            name="513-value scan",
+            buffers={"x": [1] * n, "out": [0] * n},
+            params={"n": n},
+            expected={"out": list(range(1, n + 1))},
+        )
+        scan_result = execute_cute_compat(
+            authored_program("inclusive_scan") or "", [scan_case],
+            task_id="inclusive_scan",
+        )
+        self.assertTrue(scan_result["success"], scan_result)
+
+        values = list(range(256, -257, -1))
+        sort_case = self._case(
+            name="513-value signed sort",
+            buffers={"x": values, "out": [0] * n},
+            params={"n": n},
+            expected={"out": sorted(values)},
+        )
+        sort_result = execute_cute_compat(
+            authored_program("sort") or "", [sort_case],
+            task_id="parallel_sort",
+        )
+        self.assertTrue(sort_result["success"], sort_result)
+
+    def test_radix2_fft_ping_pong_finishes_in_public_output(self) -> None:
+        n = 8
+        fft_case = self._case(
+            name="8-value impulse FFT",
+            buffers={
+                "real": [1.0] + [0.0] * (n - 1),
+                "imag": [0.0] * n,
+                "out_real": [0.0] * n,
+                "out_imag": [0.0] * n,
+            },
+            params={"n": n},
+            expected={"out_real": [1.0] * n, "out_imag": [0.0] * n},
+        )
+        result = execute_cute_compat(
+            authored_program("fft1d") or "", [fft_case], task_id="fft1d"
+        )
+        self.assertTrue(result["success"], result)
 
 
 if __name__ == "__main__":
