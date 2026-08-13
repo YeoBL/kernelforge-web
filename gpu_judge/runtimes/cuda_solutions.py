@@ -1456,6 +1456,14 @@ _CUDA_COMPLEXITY_OVERRIDES = {
 }
 
 
+def cuda_reference_complexity(operation: str) -> str:
+    """Return the complexity of the current CUDA reference implementation."""
+
+    return _CUDA_COMPLEXITY_OVERRIDES.get(
+        operation, performance_spec(operation).complexity
+    )
+
+
 def _program_header(complexity: str, time_limit_ms: float, summary: str) -> str:
     return f'''// Expected total work: {complexity}
 // Native limit: {time_limit_ms:g} ms; five warmed-up attempts, maximum reported.
@@ -3676,7 +3684,7 @@ def model_cuda_code(task_id: str) -> str:
     performance = performance_spec(spec.operation)
     performance = replace(
         performance,
-        complexity=_CUDA_COMPLEXITY_OVERRIDES.get(spec.operation, performance.complexity),
+        complexity=cuda_reference_complexity(spec.operation),
     )
     if spec.operation in {"reduce_sum", "reduce_max", "dot", "count", "monte_carlo", "mse"}:
         return _reduction_program(

@@ -142,106 +142,116 @@ def solve(x: cute.Tensor, out: cute.Tensor, n: cutlass.Constexpr[int], scratch_s
 '''
 
 
-_RADIX_KERNELS = _SCAN_KERNELS + '''
-
-@cute.kernel
-def make_zero_flags_i64(keys: cute.Tensor, flags: cute.Tensor, n: cutlass.Int32, bit: cutlass.Int32):
-    tx, _, _ = cute.arch.thread_idx()
-    bx, _, _ = cute.arch.block_idx()
-    bdx, _, _ = cute.arch.block_dim()
-    index = bx * bdx + tx
-    if index < n:
-        # Signed order is unsigned order after flipping the sign bit.
-        key = keys[index]
-        test_bit = bit
-        zero = ((key // (cutlass.Int64(2) ** test_bit)) % 2) == 0
-        if bit == 31:
-            zero = not zero
-        flags[index] = cutlass.Int64(1) if zero else cutlass.Int64(0)
-
-
-@cute.kernel
-def make_zero_flags_u32(keys: cute.Tensor, flags: cute.Tensor, n: cutlass.Int32, bit: cutlass.Int32):
-    tx, _, _ = cute.arch.thread_idx()
-    bx, _, _ = cute.arch.block_idx()
-    bdx, _, _ = cute.arch.block_dim()
-    index = bx * bdx + tx
-    if index < n:
-        flags[index] = cutlass.Int64(1) if ((keys[index] // (cutlass.Int64(2) ** bit)) % 2) == 0 else cutlass.Int64(0)
-
-
-@cute.kernel
-def scatter_i64(keys: cute.Tensor, flags: cute.Tensor, destination: cute.Tensor, n: cutlass.Int32):
-    tx, _, _ = cute.arch.thread_idx()
-    bx, _, _ = cute.arch.block_idx()
-    bdx, _, _ = cute.arch.block_dim()
-    index = bx * bdx + tx
-    if index < n:
-        zero_total = flags[n - 1]
-        previous = flags[index - 1] if index > 0 else cutlass.Int64(0)
-        if flags[index] > previous:
-            destination[flags[index] - 1] = keys[index]
-        else:
-            destination[zero_total + index - flags[index]] = keys[index]
-
-
-@cute.kernel
-def scatter_u32(keys: cute.Tensor, flags: cute.Tensor, destination: cute.Tensor, n: cutlass.Int32):
-    tx, _, _ = cute.arch.thread_idx()
-    bx, _, _ = cute.arch.block_idx()
-    bdx, _, _ = cute.arch.block_dim()
-    index = bx * bdx + tx
-    if index < n:
-        zero_total = flags[n - 1]
-        previous = flags[index - 1] if index > 0 else cutlass.Int64(0)
-        if flags[index] > previous:
-            destination[flags[index] - 1] = keys[index]
-        else:
-            destination[zero_total + index - flags[index]] = keys[index]
-'''
-
-
 def _sort_program(*, unsigned: bool, topk: bool = False) -> str:
-    kind = "cute.Tensor"
-    flag = "make_zero_flags_u32" if unsigned else "make_zero_flags_i64"
-    scatter = "scatter_u32" if unsigned else "scatter_i64"
-    bits = 32
-    finish = '''
-@cute.kernel
-def emit_topk(keys: cute.Tensor, out: cute.Tensor, n: cutlass.Int32, k: cutlass.Int32):
-    tx, _, _ = cute.arch.thread_idx()
-    bx, _, _ = cute.arch.block_idx()
-    bdx, _, _ = cute.arch.block_dim()
-    index = bx * bdx + tx
-    if index < k:
-        out[index] = keys[n - 1 - index]
-''' if topk else ""
+    signed_flip = "" if unsigned else '''
+            if bit == 31:
+                digit = cutlass.Int64(1) - digit'''
     signature = "x: cute.Tensor, out: cute.Tensor, n: cutlass.Int32, k: cutlass.Int32, scratch_keys: cute.Tensor, scratch_flags: cute.Tensor, scratch_temp: cute.Tensor" if topk else "x: cute.Tensor, out: cute.Tensor, n: cutlass.Int32, scratch_keys: cute.Tensor, scratch_flags: cute.Tensor"
     temporary = "scratch_temp" if topk else "out"
-    final_launch = "emit_topk(scratch_keys, out, n, k).launch(grid=((k + 127) // 128, 1, 1), block=block)" if topk else "copy_i64(scratch_keys, out, n).launch(grid=grid, block=block)"
-    return _COMMON + _RADIX_KERNELS + finish + f'''
+    emit_kernel = '''
+
+@cute.kernel
+def emit_topk(
+    scratch_keys: cute.Tensor,
+    out: cute.Tensor,
+    n: cutlass.Int32,
+    k: cutlass.Int32,
+):
+    tx, _, _ = cute.arch.thread_idx()
+    bx, _, _ = cute.arch.block_idx()
+    bdx, _, _ = cute.arch.block_dim()
+    output_index = bx * bdx + tx
+    if output_index < k:
+        out[output_index] = scratch_keys[n - 1 - output_index]
+''' if topk else ""
+    emit_launch = '''
+    emit_topk(scratch_keys, out, n, k).launch(
+        grid=((k + 127) // 128, 1, 1), block=(128, 1, 1)
+    )''' if topk else ""
+    four_bit_launches = "\n".join(
+        f"    radix_four_bits(scratch_keys, scratch_flags, {temporary}, n, {base}).launch(grid=(1, 1, 1), block=(128, 1, 1))"
+        for base in range(0, 32, 4)
+    )
+    return f'''import cutlass
+import cutlass.cute as cute
+
+
+@cute.kernel
+def copy_keys(x: cute.Tensor, scratch_keys: cute.Tensor, n: cutlass.Int32):
+    tx, _, _ = cute.arch.thread_idx()
+    bx, _, _ = cute.arch.block_idx()
+    bdx, _, _ = cute.arch.block_dim()
+    index = bx * bdx + tx
+    if index < n:
+        scratch_keys[index] = x[index]
+
+
+@cute.kernel
+def radix_four_bits(
+    scratch_keys: cute.Tensor,
+    scratch_flags: cute.Tensor,
+    scratch_temp: cute.Tensor,
+    n: cutlass.Int32,
+    bit_base: cutlass.Int32,
+):
+    tx, _, _ = cute.arch.thread_idx()
+    bdx, _, _ = cute.arch.block_dim()
+    chunk_size = (n + bdx - 1) // bdx
+    start = tx * chunk_size
+    stop = min(start + chunk_size, n)
+
+    # Four statically staged passes avoid both a 32-pass host expansion and
+    # NVVM control flow containing a dynamic loop around CTA barriers.
+    for pass_index in cutlass.range_constexpr(4):
+        bit = bit_base + pass_index
+        running = cutlass.Int64(0)
+        for index in range(start, stop):
+            # Shift-and-mask lowers directly to integer NVVM operations.
+            digit = (scratch_keys[index] >> bit) & cutlass.Int64(1)
+{signed_flip}
+            running += cutlass.Int64(1) - digit
+            scratch_flags[index] = running
+        if start < n:
+            scratch_temp[tx] = running
+        cute.arch.sync_threads()
+
+        if tx == 0:
+            active_chunks = (n + chunk_size - 1) // chunk_size
+            chunk_prefix = cutlass.Int64(0)
+            for lane in range(active_chunks):
+                chunk_total = scratch_temp[lane]
+                scratch_temp[lane] = chunk_prefix
+                chunk_prefix += chunk_total
+        cute.arch.sync_threads()
+
+        if start < n:
+            chunk_prefix = scratch_temp[tx]
+            for index in range(start, stop):
+                scratch_flags[index] += chunk_prefix
+        cute.arch.sync_threads()
+
+        zero_total = scratch_flags[n - 1]
+        for index in range(start, stop):
+            previous = scratch_flags[index - 1] if index > 0 else cutlass.Int64(0)
+            if scratch_flags[index] > previous:
+                scratch_temp[scratch_flags[index] - 1] = scratch_keys[index]
+            else:
+                scratch_temp[zero_total + index - scratch_flags[index]] = scratch_keys[index]
+        cute.arch.sync_threads()
+
+        for index in range(start, stop):
+            scratch_keys[index] = scratch_temp[index]
+        cute.arch.sync_threads()
+{emit_kernel}
+
 
 @cute.jit
 def solve({signature}):
-    # Stable LSD radix partition: 32/64 linear passes, independent of key order.
-    block = (128, 1, 1)
-    grid = ((n + 127) // 128, 1, 1)
-    copy_i64(x, scratch_keys, n).launch(grid=grid, block=block)
-    for bit in cutlass.range_constexpr({bits}):
-        {flag}(scratch_keys, scratch_flags, n, bit).launch(grid=grid, block=block)
-        inclusive_chunk_scan(scratch_flags, n, 256).launch(
-            grid=(((n + 255) // 256 + 127) // 128, 1, 1), block=block
-        )
-        # Benchmarks fit one hierarchy level; integration may generalize this scan helper.
-        scan_chunk_sums(scratch_flags, {temporary}, n, 256).launch(
-            grid=(((n + 255) // 256 + 127) // 128, 1, 1), block=block
-        )
-        chunks = (n + 255) // 256
-        inclusive_chunk_scan({temporary}, chunks, chunks).launch(grid=(1, 1, 1), block=block)
-        add_chunk_offsets(scratch_flags, {temporary}, n, 256).launch(grid=grid, block=block)
-        {scatter}(scratch_keys, scratch_flags, {temporary}, n).launch(grid=grid, block=block)
-        copy_i64({temporary}, scratch_keys, n).launch(grid=grid, block=block)
-    {final_launch}
+    copy_keys(x, scratch_keys, n).launch(
+        grid=((n + 127) // 128, 1, 1), block=(128, 1, 1)
+    )
+{four_bit_launches}
+{emit_launch}
 '''
 
 

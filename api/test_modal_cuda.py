@@ -123,6 +123,26 @@ class ModalClientTests(unittest.TestCase):
             with self.assertRaisesRegex(modal_cuda.ModalCudaError, "exceeded"):
                 modal_cuda.poll_verification("fc-timeout")
 
+    def test_call_graph_timeout_is_terminal_not_running(self):
+        class TimedOutCall:
+            def get(self, timeout: int):
+                raise TimeoutError()
+
+            def get_call_graph(self):
+                return [SimpleNamespace(status=SimpleNamespace(name="TIMEOUT"))]
+
+        fake_modal = SimpleNamespace(
+            FunctionCall=SimpleNamespace(from_id=lambda job_id: TimedOutCall()),
+        )
+        with patch.object(modal_cuda, "_modal_module", return_value=fake_modal), patch.object(
+            modal_cuda, "_has_credentials", return_value=True
+        ):
+            with self.assertRaisesRegex(
+                modal_cuda.ModalCudaError,
+                r"^Modal verification exceeded the worker time limit\.$",
+            ):
+                modal_cuda.poll_verification("fc-timeout")
+
 
 if __name__ == "__main__":
     unittest.main()

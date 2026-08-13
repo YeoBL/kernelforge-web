@@ -55,7 +55,14 @@ class CuteCriticalScansTests(unittest.TestCase):
         fft = authored_program("fft1d") or ""
         graph = authored_program("apsp") or ""
         self.assertIn("scan_chunk_sums", scan)
-        self.assertIn("for bit in cutlass.range_constexpr(32)", sort)
+        self.assertIn("def radix_four_bits(", sort)
+        self.assertIn("cutlass.range_constexpr(4)", sort)
+        self.assertIn("cute.arch.sync_threads()", sort)
+        self.assertEqual(sort.count("radix_four_bits("), 9)
+        self.assertEqual(sort.count(".launch("), 9)
+        self.assertIn(">> bit", sort)
+        self.assertNotIn("** bit", sort)
+        self.assertNotIn("range_constexpr(32)", sort)
         self.assertIn("butterfly", fft)
         self.assertIn("for middle in cutlass.range_constexpr(n)", graph)
         self.assertIn("block=(16, 16, 1)", graph)
@@ -86,6 +93,18 @@ class CuteCriticalScansTests(unittest.TestCase):
             task_id="parallel_sort",
         )
         self.assertTrue(sort_result["success"], sort_result)
+
+        k = 256
+        topk_case = self._case(
+            name="256 outputs exceed one CTA width",
+            buffers={"x": values, "out": [0] * k},
+            params={"n": n, "k": k},
+            expected={"out": sorted(values, reverse=True)[:k]},
+        )
+        topk_result = execute_cute_compat(
+            authored_program("topk") or "", [topk_case], task_id="top_k"
+        )
+        self.assertTrue(topk_result["success"], topk_result)
 
     def test_radix2_fft_ping_pong_finishes_in_public_output(self) -> None:
         n = 8

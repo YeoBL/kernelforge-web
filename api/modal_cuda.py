@@ -26,6 +26,7 @@ MODAL_FUNCTIONS = {
     "cute": "verify_cute",
 }
 _QUEUED_STATES = {"PENDING", "QUEUED", "WAITING"}
+_FAILED_TERMINAL_STATES = {"FAILED", "CANCELLED", "TIMEOUT", "TIMED_OUT", "ERRORED"}
 _NETWORK_RETRY_ATTEMPTS = 3
 _NETWORK_RETRY_DELAY_SECONDS = 0.4
 _CALL_FETCH_TIMEOUT_SECONDS = 1.0
@@ -169,7 +170,15 @@ def _safe_call_graph(call, timeout: float = 1.0) -> list[Any] | None:
 
 
 def _is_terminal(status: str | None) -> bool:
-    return status in {"COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT", "ERRORED"}
+    return status == "COMPLETED" or status in _FAILED_TERMINAL_STATES
+
+
+def _terminal_error(status: str) -> ModalCudaError:
+    if status in {"TIMEOUT", "TIMED_OUT"}:
+        return ModalCudaError("Modal verification exceeded the worker time limit.")
+    if status == "CANCELLED":
+        return ModalCudaError("Modal verification was cancelled before it completed.")
+    return ModalCudaError(f"Modal verification ended with status {status.lower()}.")
 
 
 def integration_status() -> dict[str, Any]:
@@ -246,6 +255,8 @@ def poll_verification(job_id: str) -> dict[str, Any]:
         if direct_status:
             if direct_status in _QUEUED_STATES:
                 return {"job_id": job_id, "status": "queued", "provider": "modal"}
+            if direct_status in _FAILED_TERMINAL_STATES:
+                raise _terminal_error(direct_status)
             if _is_terminal(direct_status):
                 result = _safe_call_get(call)
                 if result is None:
@@ -271,8 +282,13 @@ def poll_verification(job_id: str) -> dict[str, Any]:
             states = {_normalize_status(getattr(item, "status", None)) for item in graph}
             if states and states <= _QUEUED_STATES:
                 return {"job_id": job_id, "status": "queued", "provider": "modal"}
+            failed_states = states & _FAILED_TERMINAL_STATES
+            if failed_states:
+                raise _terminal_error(sorted(failed_states)[0])
 
         return {"job_id": job_id, "status": "running", "provider": "modal"}
+    except ModalCudaError:
+        raise
     except Exception as error:
         if _is_retryable(error):
             return {"job_id": job_id, "status": "running", "provider": "modal"}

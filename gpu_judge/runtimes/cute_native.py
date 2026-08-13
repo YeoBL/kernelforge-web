@@ -29,6 +29,33 @@ class CuteSourceError(ValueError):
     """Raised when submitted source does not expose the CuTe DSL contract."""
 
 
+def _specialization_key(
+    names: Sequence[str],
+    tensors: Mapping[str, Any],
+    params: Mapping[str, Any],
+    constexpr_names: frozenset[str],
+) -> tuple[tuple[Any, ...], ...]:
+    """Describe the CuTe compile-time ABI for one correctness case.
+
+    Every tensor is passed through ``mark_layout_dynamic()``, so its element
+    count is deliberately absent. Dtype remains part of the specialization;
+    annotated runtime scalars specialize by Python kind, while Constexpr
+    parameters additionally specialize by value.
+    """
+    key: list[tuple[Any, ...]] = []
+    for name in names:
+        if name in tensors:
+            key.append((name, "tensor", str(tensors[name].dtype)))
+            continue
+        value = params[name]
+        value_type = type(value).__qualname__
+        if name in constexpr_names:
+            key.append((name, "constexpr", value_type, value))
+        else:
+            key.append((name, "scalar", value_type))
+    return tuple(key)
+
+
 def _load_solve(source: str) -> tuple[Any, tempfile.TemporaryDirectory[str]]:
     tree = ast.parse(source, filename="<cute_solution>", mode="exec")
     allowed = {"cutlass", "cutlass.cute", "cutlass.cute.runtime", "math"}
@@ -104,6 +131,8 @@ def execute_native_cute(
 
     tests: list[dict[str, Any]] = []
     compile_time_ms = 0.0
+    compiled_specializations: dict[tuple[tuple[Any, ...], ...], Any] = {}
+    failed_specializations: dict[tuple[tuple[Any, ...], ...], str] = {}
     try:
         for case_index, case in enumerate(cases):
             tensors = {
@@ -140,7 +169,25 @@ def execute_native_cute(
                         "solve parameters do not match this task: " + ", ".join(unknown)
                     )
                 with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
-                    compiled = cute.compile(solve, *arguments)
+                    specialization = _specialization_key(
+                        names, tensors, case["params"], constexpr_names
+                    )
+                    prior_failure = failed_specializations.get(specialization)
+                    if prior_failure is not None:
+                        raise CuteSourceError(
+                            "CuTe compilation already failed for this shared "
+                            f"specialization: {prior_failure}"
+                        )
+                    compiled = compiled_specializations.get(specialization)
+                    if compiled is None:
+                        try:
+                            compiled = cute.compile(solve, *arguments)
+                        except Exception as error:
+                            failed_specializations[specialization] = (
+                                f"{type(error).__name__}: {error}"
+                            )
+                            raise
+                        compiled_specializations[specialization] = compiled
                     # Constexpr arguments specialize the host program at
                     # compile time and are intentionally absent from the JIT
                     # executor's runtime ABI.

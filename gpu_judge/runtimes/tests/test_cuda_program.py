@@ -11,7 +11,10 @@ from gpu_judge.runtimes.cuda_emulator import (
     runtime_status,
     starter_cuda_code,
 )
-from gpu_judge.runtimes.cuda_solutions import model_cuda_code
+from gpu_judge.runtimes.cuda_solutions import (
+    cuda_reference_complexity,
+    model_cuda_code,
+)
 from gpu_judge.performance import covered_operations, performance_spec
 from gpu_judge.task_contracts import COMPUTATION_RULES, _mathify_inline_code
 
@@ -101,7 +104,7 @@ class CudaProgramTests(unittest.TestCase):
                 self.assertGreater(performance.time_limit_ms, 0)
                 self.assertIn(performance.preferred_unit, {"µs", "ms"})
                 self.assertIn(
-                    f"// Expected total work: {performance.complexity}",
+                    f"// Expected total work: {cuda_reference_complexity(spec.operation)}",
                     model_cuda_code(task_id),
                 )
 

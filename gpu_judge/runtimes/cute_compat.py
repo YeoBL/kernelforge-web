@@ -43,6 +43,12 @@ class _Arch:
     def grid_dim(self): return self.grid_shape
 
     @staticmethod
+    def sync_threads() -> None:
+        # Compatibility execution rewrites this call to a generator yield so
+        # every simulated CTA thread reaches each barrier before any resumes.
+        return None
+
+    @staticmethod
     def atomic_add(pointer: Any, value: Any, **_: Any) -> Any:
         previous = pointer[0]
         pointer[0] = previous + value
@@ -74,11 +80,27 @@ class _KernelLaunch:
             for by in range(self.arch.grid_shape[1]):
                 for bx in range(self.arch.grid_shape[0]):
                     self.arch.block = (bx, by, bz)
+                    suspended: list[tuple[tuple[int, int, int], Any]] = []
                     for tz in range(self.arch.block_shape[2]):
                         for ty in range(self.arch.block_shape[1]):
                             for tx in range(self.arch.block_shape[0]):
                                 self.arch.thread = (tx, ty, tz)
-                                self.function(*self.arguments)
+                                invocation = self.function(*self.arguments)
+                                if hasattr(invocation, "__next__"):
+                                    suspended.append(((tx, ty, tz), invocation))
+                    # Barrier-bearing kernels are generators after the AST
+                    # rewrite below. Advance the entire CTA one phase at a
+                    # time, restoring each generator's thread coordinates.
+                    while suspended:
+                        next_phase: list[tuple[tuple[int, int, int], Any]] = []
+                        for coordinates, invocation in suspended:
+                            self.arch.thread = coordinates
+                            try:
+                                next(invocation)
+                                next_phase.append((coordinates, invocation))
+                            except StopIteration:
+                                pass
+                        suspended = next_phase
 
 
 class _TensorArgument:
@@ -256,6 +278,26 @@ def _compile(source: str) -> tuple[Any, _FakeCute]:
         if isinstance(node, ast.ImportFrom):
             if node.level or (node.module or "") not in allowed:
                 raise CuteCompatibilityError("That import is not supported by the local CuTe checker.")
+
+    class _BarrierYield(ast.NodeTransformer):
+        def visit_Expr(self, node: ast.Expr) -> ast.AST:
+            self.generic_visit(node)
+            call = node.value
+            if (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and call.func.attr == "sync_threads"
+                and isinstance(call.func.value, ast.Attribute)
+                and call.func.value.attr == "arch"
+                and isinstance(call.func.value.value, ast.Name)
+                and call.func.value.value.id == "cute"
+            ):
+                return ast.copy_location(ast.Expr(ast.Yield()), node)
+            return node
+
+    # Let barrier-bearing kernels suspend at each CTA barrier. This preserves
+    # native cooperative semantics while keeping ordinary kernels unchanged.
+    tree = _BarrierYield().visit(tree)
 
     # The real modules are represented by the small objects injected below.
     # Removing their import statements avoids depending on Python's package
