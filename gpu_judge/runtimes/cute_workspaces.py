@@ -116,7 +116,9 @@ def workspace_names(parameter_names: Sequence[str]) -> tuple[str, ...]:
 
 
 def workspace_is_integer(name: str, case: Mapping[str, Any]) -> bool:
-    integer_tokens = ("flag", "index", "rank", "count", "queue", "offset")
+    integer_tokens = (
+        "flag", "index", "rank", "count", "queue", "offset", "carry",
+    )
     if any(token in name for token in integer_tokens):
         return True
     output = case["buffers"].get("out")

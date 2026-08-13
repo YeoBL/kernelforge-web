@@ -5,6 +5,7 @@ import unittest
 
 from gpu_judge.engine import _SPECS
 from gpu_judge.runtimes.registry import execute_runtime
+from gpu_judge.runtimes.model_solutions import model_solution_for
 from gpu_judge.runtimes.triton_compat import compile_triton_source
 from gpu_judge.runtimes.triton_solutions import triton_solution_for
 
@@ -22,8 +23,68 @@ MUST_REWRITE_TASKS = {
     "gated_transformer_block",
 }
 
+LOCALLY_EXECUTABLE_SHOULD_REWRITES = {
+    "dense_attention", "causal_attention", "alibi_attention",
+    "decayed_causal_attention", "grouped_query_attention",
+    "quantized_cache_attention", "sink_augmented_attention",
+    "multihead_attention", "multihead_cross_attention",
+    "least_squares_fit", "feature_batch_norm", "sparse_dense_product",
+    "linear_recurrence", "selective_state_scan", "gae_reverse_scan",
+    "all_pairs_paths",
+}
+
+NATIVE_DENSE_SHOULD_REWRITES = {
+    "matrix_multiply", "affine_projection", "batched_matmul", "integer_matrix_power",
+    "fp16_batched_matmul", "int4_weight_matmul", "attention_value_backward",
+}
+
 
 class AuthoredTritonSolutionTests(unittest.TestCase):
+    def test_native_dense_should_rewrites_use_two_dimensional_dot_tiles(self) -> None:
+        self.assertEqual(len(NATIVE_DENSE_SHOULD_REWRITES), 7)
+        for task_id in NATIVE_DENSE_SHOULD_REWRITES:
+            source = triton_solution_for(task_id)
+            assert source is not None
+            with self.subTest(task=task_id):
+                compiled = compile_triton_source(source)
+                self.assertTrue(compiled.has_orchestrator)
+                self.assertIn("tl.dot", source)
+                self.assertIn("[:, None]", source)
+                self.assertIn("[None, :]", source)
+                self.assertNotIn("KF_SCALAR_MODEL", source)
+                self.assertNotIn("KF_TEACHING_REFERENCE", source)
+
+    def test_int8_matmul_uses_native_valid_generic_fallback(self) -> None:
+        self.assertIsNone(triton_solution_for("int8_matmul"))
+        source = model_solution_for("int8_matmul", "triton")
+        compile_triton_source(source)
+        self.assertIn("KF_SCALAR_MODEL", source)
+        self.assertNotIn("tl.dot", source)
+
+    def test_locally_executable_should_rewrites_are_structural_and_correct(self) -> None:
+        self.assertEqual(len(LOCALLY_EXECUTABLE_SHOULD_REWRITES), 16)
+        for task_id in LOCALLY_EXECUTABLE_SHOULD_REWRITES:
+            source = triton_solution_for(task_id)
+            assert source is not None
+            with self.subTest(task=task_id):
+                self.assertIn("def solve(buffers, params):", source)
+                self.assertNotIn("KF_TEACHING_REFERENCE", source)
+                result = execute_runtime(task_id, source, "triton")
+                self.assertTrue(result["success"], result)
+
+    def test_attention_should_rewrites_use_native_static_loop_bounds(self) -> None:
+        for task_id in {
+            "dense_attention", "causal_attention", "alibi_attention",
+            "decayed_causal_attention", "grouped_query_attention",
+            "quantized_cache_attention", "sink_augmented_attention",
+            "multihead_attention", "multihead_cross_attention",
+        }:
+            source = triton_solution_for(task_id)
+            assert source is not None
+            with self.subTest(task=task_id):
+                self.assertIn("tl.static_range", source)
+                self.assertNotIn("for key in range", source)
+
     def test_must_rewrite_catalog_is_complete_and_performance_candidate(self) -> None:
         self.assertEqual(len(MUST_REWRITE_TASKS), 35)
         for task_id in MUST_REWRITE_TASKS:
@@ -57,7 +118,7 @@ class AuthoredTritonSolutionTests(unittest.TestCase):
         authored = 0
         for spec in _SPECS:
             source = triton_solution_for(spec.id)
-            if source is None:
+            if source is None or spec.id in NATIVE_DENSE_SHOULD_REWRITES:
                 continue
             authored += 1
             with self.subTest(task=spec.id):
@@ -146,17 +207,6 @@ class AuthoredTritonSolutionTests(unittest.TestCase):
     def test_non_baseline_families_are_explicitly_marked(self) -> None:
         teaching_tasks = {
             "sparse_matvec",
-            "sparse_dense_product",
-            "dense_attention",
-            "causal_attention",
-            "alibi_attention",
-            "decayed_causal_attention",
-            "sink_augmented_attention",
-            "quantized_cache_attention",
-            "grouped_query_attention",
-            "multihead_attention",
-            "multihead_cross_attention",
-            "all_pairs_paths",
         }
         for task_id in teaching_tasks:
             source = triton_solution_for(task_id)
@@ -219,9 +269,9 @@ class AuthoredTritonSolutionTests(unittest.TestCase):
     def test_matrix_power_uses_binary_exponentiation_and_runner_scratch(self) -> None:
         source = triton_solution_for("integer_matrix_power")
         assert source is not None
-        self.assertIn('buffers.scratch_like("matrix")', source)
-        self.assertIn("while power > 0:", source)
-        self.assertIn("power //= 2", source)
+        self.assertIn('buffers.scratch(count, like="matrix")', source)
+        self.assertIn("while exponent > 0:", source)
+        self.assertIn("exponent //= 2", source)
         self.assertIn("matmul_kernel", source)
         self.assertNotIn('range(params["exponent"])', source)
         self.assertNotIn("KF_TEACHING_REFERENCE", source)

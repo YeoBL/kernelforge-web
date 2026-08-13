@@ -20,6 +20,7 @@ _BODIES: dict[str, str] = {
     "topk": "out = xp.topk(x, k, largest=True, sorted=True).values",
     "conv1d": "out = xp.nn.functional.conv1d(x[None, None, :], filter[None, None, :], padding=1).reshape(-1)",
     "blur1d": "out = xp.nn.functional.conv1d(x[None, None, :], filter[None, None, :], padding=1).reshape(-1)",
+    "jacobi2d": "matrix = x.reshape(rows, cols)\nout = matrix.clone()\nout[1:-1, 1:-1] = 0.25 * (matrix[:-2, 1:-1] + matrix[2:, 1:-1] + matrix[1:-1, :-2] + matrix[1:-1, 2:])\nout = out.reshape(-1)",
     "maxpool2d": "out = xp.nn.functional.max_pool2d(x.reshape(1, 1, rows, cols), kernel_size=2, stride=2).reshape(-1)",
     "softmax": "out = xp.softmax(x.reshape(rows, cols), dim=1).reshape(-1)",
     "layernorm": "out = xp.nn.functional.layer_norm(x.reshape(rows, cols), (cols,), eps=eps).reshape(-1)",
@@ -50,6 +51,7 @@ right[:k, :n] = b.reshape(k, n).to(xp.int8)
 accumulator = xp._int_mm(left, right)[:m, :n]
 out = (accumulator.float() * scale_a * scale_b).reshape(-1)""",
     "batchnorm": "matrix = x.reshape(rows, cols)\nvariance, mean = xp.var_mean(matrix, dim=0, correction=0, keepdim=True)\nout = (((matrix - mean) / xp.sqrt(variance + eps)) * gamma + beta).reshape(-1)",
+    "grpo": "reward_matrix = rewards.reshape(groups, width)\nvariance, mean = xp.var_mean(reward_matrix, dim=1, correction=0, keepdim=True)\nadvantage = (reward_matrix - mean) / xp.sqrt(variance + eps)\nratio = xp.exp(new_logp.reshape(groups, width) - old_logp.reshape(groups, width))\nout = (-ratio * advantage).reshape(-1)",
     "fused_residual_rms": "combined = x.reshape(rows, cols) + residual.reshape(rows, cols)\nout = xp.nn.functional.rms_norm(combined, (cols,), eps=eps).reshape(-1)",
     "group_norm": "matrix = x.reshape(batch, channels, spatial)\nout = xp.nn.functional.group_norm(matrix, groups, gamma, beta, eps).reshape(-1)",
     "swiglu_mlp": "matrix = x.reshape(batch, model)\ngate_values = xp.nn.functional.linear(matrix, gate.reshape(hidden, model))\nup_values = xp.nn.functional.linear(matrix, up.reshape(hidden, model))\nhidden_values = xp.nn.functional.silu(gate_values) * up_values\nout = xp.nn.functional.linear(hidden_values, down.reshape(model, hidden)).reshape(-1)",
@@ -153,6 +155,42 @@ out = (mixed + xp.nn.functional.linear(activated, ff.reshape(dim, dim))).reshape
 
 def pytorch_body(operation: str) -> str | None:
     """Return a reviewed PyTorch body, or ``None`` for the shared fallback."""
+    if operation == "nbody":
+        return """CHUNK_SIZE = 256
+points = positions.reshape(bodies, 2)
+other_index = xp.arange(bodies, device=positions.device)[None, :]
+chunks = []
+for start in range(0, bodies, CHUNK_SIZE):
+    stop = min(start + CHUNK_SIZE, bodies)
+    delta = points[None, :, :] - points[start:stop, None, :]
+    distance_squared = (delta * delta).sum(dim=2) + softening * softening
+    inverse_cube = distance_squared ** -1.5
+    focal_index = xp.arange(start, stop, device=positions.device)[:, None]
+    inverse_cube = inverse_cube.masked_fill(focal_index == other_index, 0)
+    chunks.append((delta * inverse_cube[:, :, None]).sum(dim=1))
+out = xp.cat(chunks).reshape(-1)"""
+    if operation == "boids":
+        return """CHUNK_SIZE = 256
+point = positions.reshape(n, 2)
+velocity = velocities.reshape(n, 2)
+other_index = xp.arange(n, device=positions.device)[None, :]
+chunks = []
+for start in range(0, n, CHUNK_SIZE):
+    stop = min(start + CHUNK_SIZE, n)
+    focal_point = point[start:stop]
+    focal_velocity = velocity[start:stop]
+    delta = point[None, :, :] - focal_point[:, None, :]
+    focal_index = xp.arange(start, stop, device=positions.device)[:, None]
+    mask = ((delta * delta).sum(dim=2) <= radius * radius) & (focal_index != other_index)
+    weight = mask.to(dtype=positions.dtype)
+    count = weight.sum(dim=1, keepdim=True)
+    safe_count = count.clamp_min(1)
+    center = (weight @ point) / safe_count
+    alignment = (weight @ velocity) / safe_count
+    separation = -(delta * weight[:, :, None]).sum(dim=1)
+    change = 0.1 * (center - focal_point) + 0.1 * (alignment - focal_velocity) + 0.05 * separation
+    chunks.append(xp.where(count > 0, focal_velocity + change, focal_velocity))
+out = xp.cat(chunks).reshape(-1)"""
     if operation == "linear_recurrence":
         return """coefficients = a.reshape(batch, length)
 inputs = x.reshape(batch, length)

@@ -13,6 +13,10 @@ from gpu_judge.runtimes.triton_must_composites import triton_must_composite_solu
 from gpu_judge.runtimes.triton_must_reductions import triton_must_reduction_solution
 from gpu_judge.runtimes.triton_must_scans_selection import triton_must_scan_selection_solution
 from gpu_judge.runtimes.triton_must_spectral_graph import triton_must_spectral_graph_solution
+from gpu_judge.runtimes.triton_should_attention import triton_should_attention_solution
+from gpu_judge.runtimes.triton_should_dense import triton_should_dense_solution
+from gpu_judge.runtimes.triton_should_scans_apsp import triton_should_scans_apsp_solution
+from gpu_judge.runtimes.triton_should_stats_sparse import triton_should_stats_sparse_solution
 
 
 _IMPORTS = """import triton
@@ -295,7 +299,8 @@ def spmv_kernel(row_ptr, col_idx, values, vector, out, rows):
     tl.store(out + row, total)
 
 def solve(buffers, params):
-    spmv_kernel[(params["rows"],)](buffers["row_ptr"], buffers["col_idx"], buffers["values"], buffers["vector"], buffers["out"], params["rows"])
+    NUM_WARPS = 4
+    spmv_kernel[(params["rows"],)](buffers["row_ptr"], buffers["col_idx"], buffers["values"], buffers["vector"], buffers["out"], params["rows"], num_warps=NUM_WARPS)
 """
     if operation == "spmm":
         return _IMPORTS + _TEACHING_REFERENCE + """@triton.jit
@@ -576,11 +581,12 @@ def router_normalize_kernel(weights, tokens, topk, TOPK_BLOCK: tl.constexpr):
     tl.store(weights + token * topk + ranks, normalized, mask=mask)
 
 def solve(buffers, params):
-    expert_block = triton.next_power_of_2(params["experts"])
-    topk_block = triton.next_power_of_2(params["topk"])
+    EXPERT_BLOCK = triton.next_power_of_2(params["experts"])
+    TOPK_BLOCK = triton.next_power_of_2(params["topk"])
+    NUM_WARPS = 4
     grid = (params["tokens"],)
-    router_select_kernel[grid](buffers["scores"], buffers["indices"], buffers["weights"], params["tokens"], params["experts"], params["topk"], EXPERT_BLOCK=expert_block, TOPK=params["topk"])
-    router_normalize_kernel[grid](buffers["weights"], params["tokens"], params["topk"], TOPK_BLOCK=topk_block)
+    router_select_kernel[grid](buffers["scores"], buffers["indices"], buffers["weights"], params["tokens"], params["experts"], params["topk"], EXPERT_BLOCK=EXPERT_BLOCK, TOPK=params["topk"], num_warps=NUM_WARPS)
+    router_normalize_kernel[grid](buffers["weights"], params["tokens"], params["topk"], TOPK_BLOCK=TOPK_BLOCK, num_warps=NUM_WARPS)
 """
     return None
 
@@ -748,7 +754,8 @@ def conv_kernel(x, filter, out, rows, cols, filter_size, FILTER: tl.constexpr):
     tl.store(out + row * cols + col, result)
 
 def solve(buffers, params):
-    conv_kernel[(params["cols"], params["rows"])](buffers["x"], buffers["filter"], buffers["out"], params["rows"], params["cols"], params["filter_size"], FILTER=params["filter_size"])
+    NUM_WARPS = 4
+    conv_kernel[(params["cols"], params["rows"])](buffers["x"], buffers["filter"], buffers["out"], params["rows"], params["cols"], params["filter_size"], FILTER=params["filter_size"], num_warps=NUM_WARPS)
 """
     if operation == "conv3d":
         return _IMPORTS + """@triton.jit
@@ -769,7 +776,8 @@ def conv_kernel(x, filter, out, depth, rows, cols):
     tl.store(out + (plane * rows + row) * cols + col, result)
 
 def solve(buffers, params):
-    conv_kernel[(params["cols"], params["rows"], params["depth"])](buffers["x"], buffers["filter"], buffers["out"], params["depth"], params["rows"], params["cols"])
+    NUM_WARPS = 4
+    conv_kernel[(params["cols"], params["rows"], params["depth"])](buffers["x"], buffers["filter"], buffers["out"], params["depth"], params["rows"], params["cols"], num_warps=NUM_WARPS)
 """
     if operation == "gaussian_blur2d":
         return _IMPORTS + """@triton.jit
@@ -885,7 +893,8 @@ def rope_kernel(x, out, seq, dim):
     tl.store(out + base + 1, left * sine + right * cosine)
 
 def solve(buffers, params):
-    rope_kernel[(params["dim"] // 2, params["seq"])](buffers["x"], buffers["out"], params["seq"], params["dim"])
+    NUM_WARPS = 4
+    rope_kernel[(params["dim"] // 2, params["seq"])](buffers["x"], buffers["out"], params["seq"], params["dim"], num_warps=NUM_WARPS)
 """
     if operation == "swiglu_mlp":
         return _IMPORTS + _TEACHING_REFERENCE + """@triton.jit
@@ -1010,6 +1019,18 @@ def triton_solution_for(task_id: str) -> str | None:
     must_rewrite = triton_must_spectral_graph_solution(task_id)
     if must_rewrite is not None:
         return must_rewrite
+    should_rewrite = triton_should_attention_solution(task_id)
+    if should_rewrite is not None:
+        return should_rewrite
+    should_rewrite = triton_should_dense_solution(task_id)
+    if should_rewrite is not None:
+        return should_rewrite
+    should_rewrite = triton_should_scans_apsp_solution(task_id)
+    if should_rewrite is not None:
+        return should_rewrite
+    should_rewrite = triton_should_stats_sparse_solution(task_id)
+    if should_rewrite is not None:
+        return should_rewrite
     operation = _SPECS_BY_ID[task_id].operation
     for builder in (
         _sliding_attention_candidate,

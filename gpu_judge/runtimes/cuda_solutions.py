@@ -363,16 +363,17 @@ if (GX < n) {
     "affine_projection": """
 // Threads producing different outputs for the same batch row reuse one
 // shared input tile instead of rereading it from global memory.
+constexpr int TILE_SIZE = 16;
 __shared__ float input_tile[256];
 float total = GX < outputs ? bias[GX] : 0.0f;
-for (int tile_start = 0; tile_start < inputs; tile_start += 16) {
+for (int tile_start = 0; tile_start < inputs; tile_start += TILE_SIZE) {
     const int feature = tile_start + int(threadIdx.x);
-    input_tile[threadIdx.y * 16 + threadIdx.x] =
+    input_tile[threadIdx.y * TILE_SIZE + threadIdx.x] =
         GY < batch && feature < inputs ? x[GY * inputs + feature] : 0.0f;
     __syncthreads();
     if (GY < batch && GX < outputs) {
-        for (int inner = 0; inner < 16 && tile_start + inner < inputs; ++inner) {
-            total += input_tile[threadIdx.y * 16 + inner]
+        for (int inner = 0; inner < TILE_SIZE && tile_start + inner < inputs; ++inner) {
+            total += input_tile[threadIdx.y * TILE_SIZE + inner]
                 * weight[GX * inputs + tile_start + inner];
         }
     }
@@ -1238,25 +1239,49 @@ if (GZ < heads && GY < queries && GX < dim) {
 }
 """,
     "boids": """
+constexpr int TILE_SIZE = 128;
+__shared__ float position_tile[256];
+__shared__ float velocity_tile[256];
+float position_x = 0.0f;
+float position_y = 0.0f;
+float velocity_x = 0.0f;
+float velocity_y = 0.0f;
 if (GX < n) {
-    const float position_x = positions[2 * GX];
-    const float position_y = positions[2 * GX + 1];
-    float velocity_x = velocities[2 * GX];
-    float velocity_y = velocities[2 * GX + 1];
-    float center_x = 0.0f, center_y = 0.0f, align_x = 0.0f, align_y = 0.0f;
-    float separation_x = 0.0f, separation_y = 0.0f;
-    int neighbors = 0;
-    for (int other = 0; other < n; ++other) {
+    position_x = positions[2 * GX];
+    position_y = positions[2 * GX + 1];
+    velocity_x = velocities[2 * GX];
+    velocity_y = velocities[2 * GX + 1];
+}
+float center_x = 0.0f, center_y = 0.0f, align_x = 0.0f, align_y = 0.0f;
+float separation_x = 0.0f, separation_y = 0.0f;
+int neighbors = 0;
+for (int tile_start = 0; tile_start < n; tile_start += TILE_SIZE) {
+    const int staged = tile_start + int(threadIdx.x);
+    if (staged < n) {
+        position_tile[2 * threadIdx.x] = positions[2 * staged];
+        position_tile[2 * threadIdx.x + 1] = positions[2 * staged + 1];
+        velocity_tile[2 * threadIdx.x] = velocities[2 * staged];
+        velocity_tile[2 * threadIdx.x + 1] = velocities[2 * staged + 1];
+    }
+    __syncthreads();
+    const int tile_count = min(TILE_SIZE, n - tile_start);
+    for (int local_other = 0; GX < n && local_other < tile_count; ++local_other) {
+        const int other = tile_start + local_other;
         if (other == GX) continue;
-        const float dx = positions[2 * other] - position_x;
-        const float dy = positions[2 * other + 1] - position_y;
+        const float dx = position_tile[2 * local_other] - position_x;
+        const float dy = position_tile[2 * local_other + 1] - position_y;
         if (dx * dx + dy * dy <= radius * radius) {
             ++neighbors;
-            center_x += positions[2 * other]; center_y += positions[2 * other + 1];
-            align_x += velocities[2 * other]; align_y += velocities[2 * other + 1];
+            center_x += position_tile[2 * local_other];
+            center_y += position_tile[2 * local_other + 1];
+            align_x += velocity_tile[2 * local_other];
+            align_y += velocity_tile[2 * local_other + 1];
             separation_x -= dx; separation_y -= dy;
         }
     }
+    __syncthreads();
+}
+if (GX < n) {
     if (neighbors > 0) {
         center_x /= neighbors; center_y /= neighbors; align_x /= neighbors; align_y /= neighbors;
         velocity_x += 0.1f * (center_x - position_x) + 0.1f * (align_x - velocity_x) + 0.05f * separation_x;
@@ -1400,6 +1425,7 @@ NATIVE_ORCHESTRATED_OPERATIONS = frozenset(
         "alibi_attention",
         "attention_sinks",
         "batchnorm",
+        "batched_matmul",
         "dft2d",
         "decaying_attention",
         "digit_adder",
@@ -1423,6 +1449,7 @@ NATIVE_ORCHESTRATED_OPERATIONS = frozenset(
         "moe_topk",
         "exclusive_scan",
         "fft1d",
+        "fp16_batched_matmul",
         "bfs_grid",
         "compact",
         "count2d",
@@ -2103,14 +2130,16 @@ def _spmv_program(
     arguments = ", ".join(item.rsplit(" ", 1)[-1].replace("*", "") for item in declarations)
     return f'''{_program_header(complexity, time_limit_ms, "One warp cooperates on each CSR row to handle uneven row lengths.")}
 __global__ void kernel({signature}) {{
+    constexpr int WARP_SIZE = 32;
+    constexpr int WARPS_PER_BLOCK = 4;
     __shared__ float partial[128];
     const int local = int(threadIdx.x);
-    const int lane = local & 31;
-    const int warp = local >> 5;
-    const int row = int(blockIdx.x) * 4 + warp;
+    const int lane = local & (WARP_SIZE - 1);
+    const int warp = local / WARP_SIZE;
+    const int row = int(blockIdx.x) * WARPS_PER_BLOCK + warp;
     float total = 0.0f;
     if (row < rows) {{
-        for (int entry = row_ptr[row] + lane; entry < row_ptr[row + 1]; entry += 32) {{
+        for (int entry = row_ptr[row] + lane; entry < row_ptr[row + 1]; entry += WARP_SIZE) {{
             total += values[entry] * vector[col_idx[entry]];
         }}
     }}
@@ -2118,14 +2147,68 @@ __global__ void kernel({signature}) {{
     __syncthreads();
     if (row < rows && lane == 0) {{
         float row_total = 0.0f;
-        for (int offset = 0; offset < 32; ++offset) row_total += partial[warp * 32 + offset];
+        for (int offset = 0; offset < WARP_SIZE; ++offset) {{
+            row_total += partial[warp * WARP_SIZE + offset];
+        }}
         out[row] = row_total;
     }}
 }}
 
 extern "C" void solve({signature}) {{
-    const dim3 threads(128, 1, 1);
-    const dim3 grid((rows + 3) / 4, 1, 1);
+    constexpr int WARP_SIZE = 32;
+    constexpr int WARPS_PER_BLOCK = 4;
+    const dim3 threads(WARP_SIZE * WARPS_PER_BLOCK, 1, 1);
+    const dim3 grid((rows + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK, 1, 1);
+    kernel<<<grid, threads>>>({arguments});
+    cudaDeviceSynchronize();
+}}
+'''
+
+
+def _batched_matmul_program(
+    declarations: list[str], complexity: str, time_limit_ms: float
+) -> str:
+    signature = ", ".join(declarations)
+    arguments = ", ".join(item.rsplit(" ", 1)[-1].replace("*", "") for item in declarations)
+    return f'''{_program_header(complexity, time_limit_ms, "Shared 16x16 operand tiles amortize global reads across each output tile.")}
+constexpr int TILE_SIZE = 16;
+
+__global__ void kernel({signature}) {{
+    __shared__ float tile_a[TILE_SIZE][TILE_SIZE];
+    __shared__ float tile_b[TILE_SIZE][TILE_SIZE];
+    const int col = int(blockIdx.x * TILE_SIZE + threadIdx.x);
+    const int row = int(blockIdx.y * TILE_SIZE + threadIdx.y);
+    const int batch_index = int(blockIdx.z);
+    float total = 0.0f;
+
+    // Cooperatively stage one K tile from each operand.
+    for (int tile_start = 0; tile_start < k; tile_start += TILE_SIZE) {{
+        const int a_col = tile_start + int(threadIdx.x);
+        const int b_row = tile_start + int(threadIdx.y);
+        tile_a[threadIdx.y][threadIdx.x] = row < m && a_col < k
+            ? a[(batch_index * m + row) * k + a_col] : 0.0f;
+        tile_b[threadIdx.y][threadIdx.x] = b_row < k && col < n
+            ? b[(batch_index * k + b_row) * n + col] : 0.0f;
+        __syncthreads();
+
+        // Reuse staged values for every output in the tile.
+        for (int inner = 0; inner < TILE_SIZE; ++inner) {{
+            total += tile_a[threadIdx.y][inner] * tile_b[inner][threadIdx.x];
+        }}
+        __syncthreads();
+    }}
+    if (batch_index < batch && row < m && col < n) {{
+        out[(batch_index * m + row) * n + col] = total;
+    }}
+}}
+
+extern "C" void solve({signature}) {{
+    const dim3 threads(TILE_SIZE, TILE_SIZE, 1);
+    const dim3 grid(
+        (n + TILE_SIZE - 1) / TILE_SIZE,
+        (m + TILE_SIZE - 1) / TILE_SIZE,
+        batch
+    );
     kernel<<<grid, threads>>>({arguments});
     cudaDeviceSynchronize();
 }}
@@ -2609,6 +2692,8 @@ def _signed_radix_program(
         "Stable signed radix ordering replaces the quadratic-stage bitonic network."
     )
     return f'''{_program_header(complexity, time_limit_ms, summary)}
+constexpr int BLOCK_SIZE = 256;
+constexpr int RADIX_BITS = 1;
 __global__ void signed_radix_prepare(const int* input, uint32_t* values, int count) {{
     const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
     if (index < count) values[index] = static_cast<uint32_t>(input[index]) ^ 0x80000000u;
@@ -2625,19 +2710,19 @@ __global__ void signed_radix_mark(
 __global__ void signed_radix_scan(
     const int* input, int* output, int* tile_sums, int count
 ) {{
-    __shared__ int values[256];
+    __shared__ int values[BLOCK_SIZE];
     const int local = int(threadIdx.x);
     const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
     values[local] = index < count ? input[index] : 0;
     __syncthreads();
-    for (int offset = 1; offset < 256; offset <<= 1) {{
+    for (int offset = 1; offset < BLOCK_SIZE; offset <<= 1) {{
         const int addend = local >= offset ? values[local - offset] : 0;
         __syncthreads();
         if (local >= offset) values[local] += addend;
         __syncthreads();
     }}
     if (index < count) output[index] = values[local];
-    if (local == 255) tile_sums[blockIdx.x] = values[local];
+    if (local == BLOCK_SIZE - 1) tile_sums[blockIdx.x] = values[local];
 }}
 
 __global__ void signed_radix_add_offsets(
@@ -2689,11 +2774,11 @@ extern "C" void solve({signature}) {{
         capacity = size_t(n);
     }}
 
-    signed_radix_prepare<<<(n + 255) / 256, 256>>>(x, values_a, n);
+    signed_radix_prepare<<<(n + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE>>>(x, values_a, n);
     uint32_t* input = values_a;
     uint32_t* output = values_b;
-    for (int bit = 0; bit < 32; ++bit) {{
-        signed_radix_mark<<<(n + 255) / 256, 256>>>(input, zero_prefix, n, bit);
+    for (int bit = 0; bit < 32; bit += RADIX_BITS) {{
+        signed_radix_mark<<<(n + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE>>>(input, zero_prefix, n, bit);
         int* level_values[16];
         int* level_sums[16];
         int level_counts[16];
@@ -2703,10 +2788,10 @@ extern "C" void solve({signature}) {{
         int* scan_output = zero_prefix;
         int count = n;
         while (true) {{
-            const int tiles = (count + 255) / 256;
+            const int tiles = (count + BLOCK_SIZE - 1) / BLOCK_SIZE;
             int* sums = cursor;
             cursor += tiles;
-            signed_radix_scan<<<tiles, 256>>>(scan_input, scan_output, sums, count);
+            signed_radix_scan<<<tiles, BLOCK_SIZE>>>(scan_input, scan_output, sums, count);
             level_values[levels] = scan_output;
             level_sums[levels] = sums;
             level_counts[levels] = count;
@@ -2717,16 +2802,20 @@ extern "C" void solve({signature}) {{
             count = tiles;
         }}
         for (int level = levels - 2; level >= 0; --level) {{
-            signed_radix_add_offsets<<<(level_counts[level] + 255) / 256, 256>>>(
+            signed_radix_add_offsets<<<
+                (level_counts[level] + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE
+            >>>(
                 level_values[level], level_sums[level], level_counts[level]
             );
         }}
-        signed_radix_scatter<<<(n + 255) / 256, 256>>>(
+        signed_radix_scatter<<<(n + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE>>>(
             input, output, zero_prefix, n, bit
         );
         uint32_t* swap = input; input = output; output = swap;
     }}
-    signed_radix_finish<<<({output_count} + 255) / 256, 256>>>(
+    signed_radix_finish<<<
+        ({output_count} + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE
+    >>>(
         input, out, n, {output_count}, {reverse}
     );
     cudaDeviceSynchronize();
@@ -2744,6 +2833,8 @@ def _radix_sort_program(
         "Thirty-two stable binary partitions implement an unsigned least-significant-bit radix sort.",
     )
     return f'''{header}
+constexpr int BLOCK_SIZE = 256;
+constexpr int RADIX_BITS = 1;
 // Mark zero bits for the current radix pass.
 __global__ void radix_mark_zeros(const uint32_t* values, int* prefix, int count, int bit) {{
     const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
@@ -2755,7 +2846,7 @@ __global__ void radix_mark_zeros(const uint32_t* values, int* prefix, int count,
 __global__ void radix_scan_tiles(
     const int* input, int* output, int* tile_sums, int count
 ) {{
-    __shared__ int values[256];
+    __shared__ int values[BLOCK_SIZE];
     const int local = int(threadIdx.x);
     const int index = int(blockIdx.x * blockDim.x + threadIdx.x);
     values[local] = index < count ? input[index] : 0;
@@ -2813,13 +2904,13 @@ extern "C" void solve({signature}) {{
         if (cudaMalloc(reinterpret_cast<void**>(&hierarchy), (size_t(n) + 32) * sizeof(int)) != cudaSuccess) return;
         capacity = size_t(n);
     }}
-    radix_copy<<<(n + 255) / 256, 256>>>(x, values_a, n);
+    radix_copy<<<(n + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE>>>(x, values_a, n);
     uint32_t* input = values_a;
     uint32_t* output = values_b;
 
     // Each bit performs mark, hierarchical prefix scan, and stable scatter.
-    for (int bit = 0; bit < 32; ++bit) {{
-        radix_mark_zeros<<<(n + 255) / 256, 256>>>(input, prefix, n, bit);
+    for (int bit = 0; bit < 32; bit += RADIX_BITS) {{
+        radix_mark_zeros<<<(n + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE>>>(input, prefix, n, bit);
         int* level_values[16];
         int* level_sums[16];
         int level_counts[16];
@@ -2829,10 +2920,10 @@ extern "C" void solve({signature}) {{
         int* scan_output = prefix;
         int count = n;
         while (true) {{
-            const int tiles = (count + 255) / 256;
+            const int tiles = (count + BLOCK_SIZE - 1) / BLOCK_SIZE;
             int* sums = cursor;
             cursor += tiles;
-            radix_scan_tiles<<<tiles, 256>>>(scan_input, scan_output, sums, count);
+            radix_scan_tiles<<<tiles, BLOCK_SIZE>>>(scan_input, scan_output, sums, count);
             level_values[level_count] = scan_output;
             level_sums[level_count] = sums;
             level_counts[level_count] = count;
@@ -2843,14 +2934,18 @@ extern "C" void solve({signature}) {{
             count = tiles;
         }}
         for (int level = level_count - 2; level >= 0; --level) {{
-            radix_add_offsets<<<(level_counts[level] + 255) / 256, 256>>>(
+            radix_add_offsets<<<
+                (level_counts[level] + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE
+            >>>(
                 level_values[level], level_sums[level], level_counts[level]
             );
         }}
-        radix_scatter<<<(n + 255) / 256, 256>>>(input, output, prefix, n, bit);
+        radix_scatter<<<(n + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE>>>(
+            input, output, prefix, n, bit
+        );
         uint32_t* swap = input; input = output; output = swap;
     }}
-    radix_copy<<<(n + 255) / 256, 256>>>(input, out, n);
+    radix_copy<<<(n + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE>>>(input, out, n);
     cudaDeviceSynchronize();
 }}
 '''
@@ -3728,6 +3823,10 @@ def model_cuda_code(task_id: str) -> str:
         return _digit_adder_program(declarations, performance.complexity, performance.time_limit_ms)
     if spec.operation == "spmv":
         return _spmv_program(
+            declarations, performance.complexity, performance.time_limit_ms
+        )
+    if spec.operation in {"batched_matmul", "fp16_batched_matmul"}:
+        return _batched_matmul_program(
             declarations, performance.complexity, performance.time_limit_ms
         )
     if spec.operation == "cross_entropy":

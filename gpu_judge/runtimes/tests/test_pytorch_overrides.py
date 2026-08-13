@@ -33,6 +33,11 @@ class PyTorchOverrideTests(unittest.TestCase):
         self.assertIn("key_window", sliding)
         self.assertNotIn("query @ key.T", sliding)
 
+        for task_id in ("nbody_acceleration", "flocking_step"):
+            source = model_solution_for(task_id, "pytorch")
+            self.assertIn("CHUNK_SIZE = 256", source)
+            self.assertIn("range(0,", source)
+
     def test_fused_native_primitives_are_visible_in_model_solutions(self) -> None:
         expected = {
             "sigmoid_kernel": "xp.sigmoid",
@@ -44,10 +49,30 @@ class PyTorchOverrideTests(unittest.TestCase):
             "grouped_query_attention": "enable_gqa=True",
             "multihead_attention": "scaled_dot_product_attention",
             "channel_group_norm": "functional.group_norm",
+            "group_relative_objective": "xp.var_mean",
         }
         for task_id, fragment in expected.items():
             with self.subTest(task=task_id):
                 self.assertIn(fragment, model_solution_for(task_id, "pytorch"))
+
+    def test_jacobi_uses_only_interior_slices(self) -> None:
+        source = model_solution_for("jacobi2d", "pytorch")
+        self.assertIn("out[1:-1, 1:-1]", source)
+        self.assertNotIn("functional.pad", source)
+        self.assertNotIn("xp.arange", source)
+
+        matrix = torch.arange(20, dtype=torch.float32).reshape(4, 5)
+        expected = matrix.clone()
+        expected[1:-1, 1:-1] = 0.25 * (
+            matrix[:-2, 1:-1] + matrix[2:, 1:-1]
+            + matrix[1:-1, :-2] + matrix[1:-1, 2:]
+        )
+        actual = _solve(
+            "jacobi2d",
+            {"x": matrix.reshape(-1), "out": torch.zeros(20)},
+            {"rows": 4, "cols": 5},
+        )["out"].reshape(4, 5)
+        torch.testing.assert_close(actual, expected)
 
     def test_dtype_and_device_sensitive_references_are_explicit(self) -> None:
         int8_source = model_solution_for("int8_matmul", "pytorch")
@@ -166,6 +191,8 @@ class PyTorchOverrideTests(unittest.TestCase):
             "least_squares_fit", "rotary_pairs", "draft_token_verification",
             "linear_recurrence", "selective_state_scan", "gae_reverse_scan",
             "grid_shortest_path", "all_pairs_paths",
+            "jacobi2d", "nbody_acceleration", "group_relative_objective",
+            "flocking_step",
         )
         for task_id in tasks:
             with self.subTest(task=task_id):

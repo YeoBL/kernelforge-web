@@ -10,6 +10,7 @@ for every supported dialect.
 from __future__ import annotations
 
 import ast
+import re
 from textwrap import indent
 
 from gpu_judge.engine import _SPECS_BY_ID, _base_cases, _solution_body
@@ -29,6 +30,18 @@ from gpu_judge.runtimes.cute_critical_dense import (
 from gpu_judge.runtimes.cute_critical_scans import (
     authored_program as critical_scan_program,
 )
+from gpu_judge.runtimes.cute_should_gemm import (
+    authored_program as should_gemm_program,
+)
+from gpu_judge.runtimes.cute_should_reductions import (
+    authored_program as should_reduction_program,
+)
+from gpu_judge.runtimes.cute_should_scans import (
+    authored_program as should_scan_program,
+)
+from gpu_judge.runtimes.cute_should_tunables import (
+    authored_program as should_tunable_program,
+)
 
 
 _SERIAL_SCALAR_MODEL_OPERATIONS = frozenset(
@@ -36,6 +49,35 @@ _SERIAL_SCALAR_MODEL_OPERATIONS = frozenset(
         "bfs", "compact", "count", "count2d", "count3d", "dot",
         "fp16_dot", "histogram", "max_window_sum", "monte_carlo",
         "monte_carlo_integral", "mse", "ppo", "reduce_max", "reduce_sum",
+    }
+)
+
+_TRITON_KEEP_TUNABLE_TASKS = frozenset(
+    {
+        "binary_threshold", "causal_depthwise_filter", "color_inversion",
+        "draft_token_verification", "embedding_lookup", "geglu_gate",
+        "gelu_kernel", "groupwise_dequant", "interleave_vectors",
+        "iterated_hash", "jacobi2d", "kmeans_assignment",
+        "leaky_relu_kernel", "logistic_predictions", "matrix_add",
+        "matrix_transpose", "matrix_vector", "nearest_point", "relu_kernel",
+        "reverse_buffer", "rgb_grayscale", "saxpy", "sigmoid_kernel",
+        "silu_kernel", "swiglu_gate", "tanh_kernel", "value_clamp",
+        "vector_add", "vector_copy", "vector_multiply", "vector_subtract",
+    }
+)
+
+_MOJO_NAMED_TUNABLE_TASKS = frozenset(
+    {
+        "inclusive_scan", "exclusive_scan", "row_softmax", "layer_norm",
+        "rms_norm", "kmeans_assignment", "nbody_acceleration", "conv2d",
+        "conv3d", "gaussian_blur2d", "nearest_point",
+        "grouped_query_attention", "residual_rms_fusion",
+        "channel_group_norm", "attention_value_backward", "flocking_step",
+        "matrix_transpose", "matrix_vector", "matrix_multiply",
+        "affine_projection", "batched_matmul", "int8_matmul",
+        "logistic_predictions", "integer_matrix_power",
+        "feature_batch_norm", "fp16_batched_matmul", "expert_router",
+        "int4_weight_matmul", "swiglu_mlp", "low_rank_adapter",
     }
 )
 
@@ -674,7 +716,11 @@ def _contract(task_id: str) -> tuple[list[tuple[str, str, bool]], tuple[str, str
 def _cute_model_code(task_id: str) -> str:
     spec = _SPECS_BY_ID[task_id]
     complete_program = (
-        critical_attention_program(spec.operation)
+        should_gemm_program(spec.operation)
+        or should_reduction_program(spec.operation)
+        or should_scan_program(spec.operation)
+        or should_tunable_program(spec.operation)
+        or critical_attention_program(spec.operation)
         or critical_dense_program(spec.operation)
         or critical_scan_program(spec.operation)
         or core_cute_program(spec.operation)
@@ -885,10 +931,13 @@ def _scalar_mojo_model_code(task_id: str) -> str:
     # One 128-thread block covers adjacent x coordinates. Keeping y/z in the
     # grid preserves the task's logical ownership without launching one block
     # per scalar output.
-    block = "(1, 1, 1)" if serial else "(128, 1, 1)"
+    named_block = task_id in _MOJO_NAMED_TUNABLE_TASKS
+    block = "(1, 1, 1)" if serial else "(BLOCK_SIZE, 1, 1)" if named_block else "(128, 1, 1)"
     grid = (
         "(1, 1, 1)"
         if serial
+        else f"((({logical[0]}) + BLOCK_SIZE - 1) // BLOCK_SIZE, {logical[1]}, {logical[2]})"
+        if named_block
         else f"((({logical[0]}) + 127) // 128, {logical[1]}, {logical[2]})"
     )
     return f'''from std.gpu import block_idx, block_dim, thread_idx
@@ -896,6 +945,7 @@ from std.gpu.host import DeviceContext, DeviceBuffer
 from std.memory import UnsafePointer
 from std.math import cos, exp, log, log1p, sin, sqrt, tanh
 
+{"comptime BLOCK_SIZE = 128" if named_block else ""}
 {required_kernel}def {kernel_name}({kernel_signature}):
 {aliases}
 {coordinates}
@@ -1177,6 +1227,28 @@ def _triton_model_code(task_id: str) -> str:
     global_z = tl.program_id(2)
 {body}'''
     )
+    orchestrator = ""
+    if task_id in _TRITON_KEEP_TUNABLE_TASKS:
+        scalar_names = [name for name, _, pointer in parameters if not pointer]
+        scalar_pattern = re.compile(
+            r"\b(" + "|".join(re.escape(name) for name in scalar_names) + r")\b"
+        )
+        host_logical = tuple(
+            scalar_pattern.sub(lambda match: f'params["{match.group(0)}"]', expression)
+            for expression in logical
+        )
+        arguments = ", ".join(
+            f'buffers["{name}"]' if pointer else f'params["{name}"]'
+            for name, _, pointer in parameters
+        )
+        orchestrator = f'''
+
+def solve(buffers, params):
+    # Launch shape is unchanged; keep its warp choice visible for later tuning.
+    NUM_WARPS = 4
+    grid = ({host_logical[0]}, {host_logical[1]}, {host_logical[2]})
+    kernel[grid]({arguments}, KF_SCALAR_MODEL=1, num_warps=NUM_WARPS)
+'''
     return f'''import triton
 import triton.language as tl
 
@@ -1184,7 +1256,7 @@ import triton.language as tl
 def kernel({signature}):
 {aliases}
 {coordinates}
-'''
+{orchestrator}'''
 
 
 def model_solution_for(task_id: str, runtime_id: str) -> str:

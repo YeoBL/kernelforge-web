@@ -114,6 +114,39 @@ MUST_REWRITE_REPLACEMENTS = {
     "kernelized_attention",
 }
 
+SECOND_REVIEW_REWRITES = {
+    "reduce_sum", "reduce_max", "dot_product", "histogram", "count_matches",
+    "stream_compaction", "dense_attention", "causal_attention",
+    "monte_carlo_circle", "bfs_edge_relaxation", "mean_squared_error",
+    "least_squares_fit", "sampled_integral", "count_grid_value",
+    "count_volume_value", "range_sum_1d", "range_sum_2d", "range_sum_3d",
+    "fixed_window_max_sum", "alibi_attention", "fp16_dot", "nucleus_filter",
+    "segmented_exclusive_scan", "linear_recurrence",
+    "decayed_causal_attention", "selective_state_scan",
+    "quantized_cache_attention", "ppo_clipped_objective",
+    "gae_reverse_scan", "sink_augmented_attention", "multihead_attention",
+    "multihead_cross_attention",
+}
+
+SECOND_REVIEW_TUNABLES = {
+    "inclusive_scan", "exclusive_scan", "row_softmax", "layer_norm",
+    "rms_norm", "kmeans_assignment", "nbody_acceleration", "conv2d", "conv3d",
+    "gaussian_blur2d", "nearest_point", "grouped_query_attention",
+    "residual_rms_fusion", "channel_group_norm", "attention_value_backward",
+    "flocking_step", "matrix_transpose", "matrix_vector", "matrix_multiply",
+    "affine_projection", "batched_matmul", "int8_matmul",
+    "logistic_predictions", "integer_matrix_power", "feature_batch_norm",
+    "fp16_batched_matmul", "expert_router", "int4_weight_matmul",
+    "swiglu_mlp", "low_rank_adapter",
+}
+
+STREAMING_ATTENTIONS = {
+    "dense_attention", "causal_attention", "alibi_attention",
+    "decayed_causal_attention", "sink_augmented_attention",
+    "multihead_attention", "multihead_cross_attention",
+    "quantized_cache_attention", "grouped_query_attention",
+}
+
 
 class MojoOptimizedSolutionTests(unittest.TestCase):
     def test_native_contract_allows_multiple_arbitrarily_named_gpu_helpers(self) -> None:
@@ -135,7 +168,9 @@ def solve(ctx, output) raises:
             "histogram",
             "inclusive_scan",
             "exclusive_scan",
-        } | ATTENTIONS | STAGED_AND_CONTAINER_FREE | NATIVE_FAILURE_REPLACEMENTS | MUST_REWRITE_REPLACEMENTS
+        } | ATTENTIONS | STAGED_AND_CONTAINER_FREE | NATIVE_FAILURE_REPLACEMENTS | MUST_REWRITE_REPLACEMENTS | {
+            "bfs_edge_relaxation", "linear_recurrence", "selective_state_scan"
+        }
         self.assertEqual(set(MOJO_OPTIMIZED_SOLUTIONS), expected)
         self.assertEqual(BLOCK_SIZE, 256)
         self.assertIsNone(optimized_mojo_solution("vector_add"))
@@ -168,13 +203,17 @@ def solve(ctx, output) raises:
                 self.assertIn("from std.gpu.primitives import block", source)
                 collective = "block.max" if task_id == "reduce_max" else "block.sum"
                 self.assertIn(collective, source)
-                self.assertIn("for index in range(lane,", source)
+                self.assertIn("ITEMS_PER_THREAD", source)
+                self.assertIn("partials", source)
+                self.assertEqual(source.count("ctx.enqueue_function["), 2)
                 self.assertIn("grid_dim=(1, 1, 1)", source)
 
-    def test_histogram_uses_atomic_updates(self) -> None:
+    def test_histogram_uses_block_partials_without_global_atomics(self) -> None:
         source = MOJO_OPTIMIZED_SOLUTIONS["histogram"]
-        self.assertIn("from std.atomic import Atomic", source)
-        self.assertIn("Atomic[DType.int32].fetch_add", source)
+        self.assertIn("block.sum", source)
+        self.assertIn("partials", source)
+        self.assertEqual(source.count("ctx.enqueue_function["), 2)
+        self.assertNotIn("Atomic", source)
 
     def test_scans_use_three_ordered_launches_and_scratch_storage(self) -> None:
         for task_id in ("inclusive_scan", "exclusive_scan"):
@@ -232,7 +271,7 @@ def solve(ctx, output) raises:
         for task_id in ATTENTIONS:
             with self.subTest(task=task_id):
                 source = MOJO_OPTIMIZED_SOLUTIONS[task_id]
-                if task_id == "grouped_query_attention":
+                if task_id in STREAMING_ATTENTIONS:
                     self.assertIn("from std.gpu.primitives import block", source)
                     self.assertIn("block.sum", source)
                     self.assertIn("feature_tiles", source)
@@ -249,6 +288,27 @@ def solve(ctx, output) raises:
                 if task_id != "kernelized_attention":
                     self.assertIn("sqrt(Float32(dim))", source)
                     self.assertNotRegex(source, r"sqrt\((?:parameter_)?dim\)")
+
+    def test_second_review_rewrites_expose_expected_gpu_structure(self) -> None:
+        for task_id in SECOND_REVIEW_REWRITES:
+            with self.subTest(task=task_id):
+                source = model_solution_for(task_id, "mojo")
+                self.assertIn("comptime BLOCK_SIZE =", source)
+                self.assertNotIn("KF_TEACHING_REFERENCE", source)
+        for task_id in ("linear_recurrence", "selective_state_scan", "gae_reverse_scan"):
+            source = MOJO_OPTIMIZED_SOLUTIONS[task_id]
+            self.assertIn("def combine(", source)
+            self.assertIn("while offset < length:", source)
+        self.assertIn("compare_exchange", MOJO_OPTIMIZED_SOLUTIONS["bfs_edge_relaxation"])
+        self.assertIn("while width < n:", MOJO_OPTIMIZED_SOLUTIONS["nucleus_filter"])
+        self.assertIn("def scan_tiles(", MOJO_OPTIMIZED_SOLUTIONS["segmented_exclusive_scan"])
+        self.assertIn("prefix[start + width] - prefix[start]", MOJO_OPTIMIZED_SOLUTIONS["fixed_window_max_sum"])
+
+    def test_second_review_tunables_are_visible_in_displayed_source(self) -> None:
+        named = re.compile(r"(?m)^comptime (?:BLOCK_SIZE|TILE_[MNK]|NUM_WARPS) =")
+        for task_id in SECOND_REVIEW_TUNABLES:
+            with self.subTest(task=task_id):
+                self.assertRegex(model_solution_for(task_id, "mojo"), named)
 
     def test_staged_algorithms_have_explicit_scratch_or_native_loops(self) -> None:
         multiple_launch = {

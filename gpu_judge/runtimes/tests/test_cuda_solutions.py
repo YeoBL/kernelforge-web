@@ -95,6 +95,37 @@ class CudaModelSolutionTests(unittest.TestCase):
         self.assertNotIn("inclusive_values", source)
         _validate_native_source(source)
 
+    def test_approved_cuda_value_gate_rewrites_are_structural(self):
+        for task_id in ("batched_matmul", "fp16_batched_matmul"):
+            with self.subTest(task=task_id):
+                source = model_cuda_code(task_id)
+                self.assertIn("constexpr int TILE_SIZE = 16;", source)
+                self.assertIn("__shared__ float tile_a", source)
+                self.assertIn("__shared__ float tile_b", source)
+                self.assertIn("const dim3 grid(", source)
+                _validate_native_source(source)
+
+        source = model_cuda_code("flocking_step")
+        self.assertIn("constexpr int TILE_SIZE = 128;", source)
+        self.assertIn("__shared__ float position_tile[256];", source)
+        self.assertIn("__shared__ float velocity_tile[256];", source)
+        result = execute_cuda_code("flocking_step", source)
+        self.assertTrue(result["success"], result)
+
+    def test_cuda_tunable_references_expose_named_constants(self):
+        expected = {
+            "parallel_sort": ("constexpr int BLOCK_SIZE = 256;", "constexpr int RADIX_BITS = 1;"),
+            "top_k": ("constexpr int BLOCK_SIZE = 256;", "constexpr int RADIX_BITS = 1;"),
+            "affine_projection": ("constexpr int TILE_SIZE = 16;",),
+            "sparse_matvec": ("constexpr int WARP_SIZE = 32;", "constexpr int WARPS_PER_BLOCK = 4;"),
+            "unsigned_radix_sort": ("constexpr int BLOCK_SIZE = 256;", "constexpr int RADIX_BITS = 1;"),
+        }
+        for task_id, markers in expected.items():
+            with self.subTest(task=task_id):
+                source = model_cuda_code(task_id)
+                for marker in markers:
+                    self.assertIn(marker, source)
+
     def test_every_cuda_solution_passes(self):
         supported = list_gpu_tasks()
         self.assertEqual(len(supported), 110)

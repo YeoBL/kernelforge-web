@@ -36,6 +36,7 @@ class _Arch:
         self.block = (0, 0, 0)
         self.block_shape = (1, 1, 1)
         self.grid_shape = (1, 1, 1)
+        self.shared: dict[tuple[tuple[int, int, int], int], list[Any]] = {}
 
     def thread_idx(self): return self.thread
     def block_idx(self): return self.block
@@ -74,6 +75,7 @@ class _KernelLaunch:
         self.arch = arch
 
     def launch(self, *, grid: Any, block: Any, **_: Any) -> None:
+        self.arch.shared.clear()
         self.arch.grid_shape = _dim(grid)
         self.arch.block_shape = _dim(block)
         for bz in range(self.arch.grid_shape[2]):
@@ -173,6 +175,24 @@ class _TensorView:
 
     def __setitem__(self, coordinate: Any, value: Any) -> None:
         self.iterator[self._linear(coordinate)] = value
+
+
+class _SmemAllocator:
+    """CTA-shared backing for the small static tensors used by authored kernels."""
+
+    def __init__(self, arch: _Arch) -> None:
+        self.arch = arch
+        self.allocation = 0
+
+    def allocate_tensor(self, element_type: Any, layout: Any, **_: Any) -> _TensorView:
+        if not isinstance(layout, _Layout):
+            layout = _Layout(layout)
+        key = (self.arch.block, self.allocation)
+        self.allocation += 1
+        size = math.prod(int(value) for value in layout.shape)
+        if key not in self.arch.shared:
+            self.arch.shared[key] = [element_type(0)] * size
+        return _TensorView(self.arch.shared[key], layout)
 
 
 class _FakeCute:
@@ -310,6 +330,7 @@ def _compile(source: str) -> tuple[Any, _FakeCute]:
 
     cute = _FakeCute()
     cutlass = _FakeCutlass(cute=cute)
+    cutlass.utils = SimpleNamespace(SmemAllocator=lambda: _SmemAllocator(cute.arch))
 
     def import_module(name: str, *_: Any, **__: Any) -> Any:
         if name == "math": return math

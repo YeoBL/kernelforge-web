@@ -13,6 +13,33 @@ from gpu_judge.runtimes.tensor_jax import execute_jax_compat_code
 
 
 class DialectModelSolutionTests(unittest.TestCase):
+    def test_triton_keep_tunable_sources_expose_live_launch_choices(self) -> None:
+        task_ids = {
+            "vector_copy", "vector_add", "vector_subtract", "vector_multiply",
+            "saxpy", "relu_kernel", "leaky_relu_kernel", "sigmoid_kernel",
+            "silu_kernel", "tanh_kernel", "gelu_kernel", "value_clamp",
+            "binary_threshold", "color_inversion", "rgb_grayscale",
+            "reverse_buffer", "interleave_vectors", "matrix_add",
+            "matrix_transpose", "matrix_vector", "jacobi2d",
+            "embedding_lookup", "kmeans_assignment", "iterated_hash",
+            "swiglu_gate", "geglu_gate", "conv2d", "conv3d",
+            "sparse_matvec", "logistic_predictions", "nearest_point",
+            "rotary_pairs", "groupwise_dequant", "expert_router",
+            "draft_token_verification", "causal_depthwise_filter",
+        }
+        self.assertEqual(len(task_ids), 36)
+        for task_id in task_ids:
+            source = model_solution_for(task_id, "triton")
+            with self.subTest(task=task_id):
+                self.assertIn("NUM_WARPS = 4", source)
+                self.assertIn("num_warps=NUM_WARPS", source)
+                self.assertIn("def solve(buffers, params):", source)
+
+        self.assertNotIn(
+            "NUM_WARPS = 4",
+            model_solution_for("gaussian_blur2d", "triton"),
+        )
+
     def test_cute_must_rewrite_set_is_performance_candidate_and_correct(self) -> None:
         task_ids = (
             "sigmoid_kernel", "inclusive_scan", "exclusive_scan",
@@ -51,13 +78,14 @@ class DialectModelSolutionTests(unittest.TestCase):
         # Matrix powers need host-side orchestration: one cooperative matrix
         # product per set bit/square, never one serial path per output value.
         self.assertIn("exponent: cutlass.Constexpr[int]", source)
-        self.assertIn("scratch_base: cute.Tensor", source)
-        self.assertIn("scratch_result: cute.Tensor", source)
-        self.assertIn("def multiply_square(", source)
+        self.assertIn("scratch_one: cute.Tensor", source)
+        self.assertIn("scratch_two: cute.Tensor", source)
+        self.assertIn("def tiled_square_product(", source)
         self.assertIn("while cutlass.const_expr(power > 0):", source)
         self.assertIn("if cutlass.const_expr(power % 2 == 1):", source)
         self.assertIn("power = power // 2", source)
-        self.assertIn("block=(16, 16, 1)", source)
+        self.assertIn("block=(8, 8, 1)", source)
+        self.assertIn("cutlass.utils.SmemAllocator()", source)
         self.assertNotIn("path_count", source)
 
         result = execute_runtime("integer_matrix_power", source, "cute")
@@ -65,7 +93,7 @@ class DialectModelSolutionTests(unittest.TestCase):
         self.assertEqual((result["passed"], result["total"]), (30, 30))
 
     def test_cute_flat_kernels_use_native_safe_coordinates(self) -> None:
-        for task_id in ("vector_copy", "vector_add", "matrix_add", "matrix_multiply"):
+        for task_id in ("vector_copy", "vector_add", "matrix_add"):
             with self.subTest(task=task_id):
                 source = model_solution_for(task_id, "cute")
                 # Runtime tensors already carry their dynamic one-dimensional
@@ -76,8 +104,9 @@ class DialectModelSolutionTests(unittest.TestCase):
                 self.assertIn("cute.arch.thread_idx()", source)
 
         matrix_source = model_solution_for("matrix_multiply", "cute")
-        self.assertIn("block=(16, 16, 1)", matrix_source)
-        self.assertIn("a[global_y * k + inner]", matrix_source)
+        self.assertIn("block=(8, 8, 1)", matrix_source)
+        self.assertIn("cutlass.utils.SmemAllocator()", matrix_source)
+        self.assertIn("a[row * k + global_inner_a]", matrix_source)
 
     def test_cute_integer_tensor_accumulators_are_int64(self) -> None:
         # Native correctness tensors created from integer fixtures are Int64;
@@ -94,10 +123,10 @@ class DialectModelSolutionTests(unittest.TestCase):
     def test_cute_mixed_integer_float_paths_cast_before_arithmetic(self) -> None:
         expected_casts = {
             "rgb_grayscale": "cutlass.Float32(buffer_rgb[base])",
-            "int8_matmul": "cutlass.Float32(accumulator)",
+            "int8_matmul": "cutlass.Float32(total)",
             "fixed_window_max_sum": "cutlass.Float32(total)",
             "groupwise_dequant": "cutlass.Float32(values[global_x] - zeros[",
-            "int4_weight_matmul": "cutlass.Float32(weight)",
+            "int4_weight_matmul": "cutlass.Float32(signed_weight)",
             "quantized_cache_attention": "cutlass.Float32(keys[",
         }
         for task_id, fragment in expected_casts.items():
@@ -105,7 +134,7 @@ class DialectModelSolutionTests(unittest.TestCase):
                 self.assertIn(fragment, model_solution_for(task_id, "cute"))
 
         digit_source = model_solution_for("decimal_digit_adder", "cute")
-        self.assertIn("carry = cutlass.Int64(0)", digit_source)
+        self.assertIn("carry_in = cutlass.Int64(0)", digit_source)
         self.assertIn("cutlass.Int64(10)", digit_source)
 
         rope_source = model_solution_for("rotary_pairs", "cute")
@@ -231,6 +260,7 @@ class DialectModelSolutionTests(unittest.TestCase):
             "int8_matmul": "astype(xp.int8)",
             "layer_norm": "constant_row = xp.all(offset == 0",
             "top_k": "jax.lax.top_k",
+            "nucleus_filter": "jax.ops.segment_sum",
             "expert_router": "jax.lax.top_k",
             "segmented_exclusive_scan": "jax.lax.scan",
             "sparse_dense_product": "jax.ops.segment_sum",
@@ -259,7 +289,8 @@ class DialectModelSolutionTests(unittest.TestCase):
         task_ids = (
             "parallel_sort", "histogram", "conv1d", "blur1d", "conv2d", "conv3d",
             "sliding_attention", "sparse_matvec", "gaussian_blur2d",
-            "int8_matmul", "top_k", "expert_router", "unsigned_radix_sort",
+            "int8_matmul", "top_k", "nucleus_filter", "expert_router",
+            "unsigned_radix_sort",
             "merge_sorted_buffers", "sparse_dense_product", "sink_augmented_attention",
             "grid_shortest_path", "layer_norm", "transformer_residual_block",
         )
@@ -268,6 +299,25 @@ class DialectModelSolutionTests(unittest.TestCase):
                 source = model_solution_for(task_id, "jax")
                 result = execute_runtime(task_id, source, "jax")
                 self.assertTrue(result["success"], result)
+
+    def test_jax_nucleus_filter_scatter_preserves_stable_ties(self) -> None:
+        source = model_solution_for("nucleus_filter", "jax")
+        self.assertEqual(source.count("xp.argsort"), 1)
+        self.assertIn("stable=True", source)
+        self.assertIn(
+            "jax.ops.segment_sum(selected, order, num_segments=n)", source,
+        )
+
+        probabilities = [0.25, 0.25, 0.25, 0.25]
+        case = _case(
+            "Stable duplicate cutoff",
+            {"probabilities": probabilities, "out": [0.0] * 4},
+            {"n": 4, "threshold": 0.5},
+            {"out": [0.25, 0.25, 0.0, 0.0]},
+            (4,),
+        )
+        result = execute_jax_compat_code(source, [case])
+        self.assertTrue(result["success"], result)
 
     def test_jax_must_rewrites_preserve_structural_complexity(self) -> None:
         sources = {

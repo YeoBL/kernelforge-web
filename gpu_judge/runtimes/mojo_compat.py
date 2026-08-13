@@ -48,6 +48,7 @@ def _translate(source: str) -> str:
             output.append(f"{match.group('indent')}def {match.group('name')}({', '.join(names)}):")
             continue
         indent, body = re.match(r"(\s*)(.*)", line).groups()  # type: ignore[union-attr]
+        body = re.sub(r"^comptime\s+", "", body)
         body = re.sub(r"^(?:var|let)\s+", "", body)
         body = re.sub(r"^([A-Za-z_]\w*)\s*:\s*[^=]+\s*=", r"\1 =", body)
         body = re.sub(r"\btrue\b", "True", body)

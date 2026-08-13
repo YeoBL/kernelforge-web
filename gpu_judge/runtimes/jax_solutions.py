@@ -118,6 +118,12 @@ right = b.reshape(k, n).astype(xp.int8).astype(xp.int32)
 out = ((left @ right) * scale_a * scale_b).reshape(-1)""",
     "topk": """# top_k avoids sorting values that cannot enter the result.
 out, _ = jax.lax.top_k(x, k)""",
+    "top_p": """order = xp.argsort(-probabilities, stable=True)
+sorted_values = probabilities[order]
+prefix_before = xp.cumsum(sorted_values, axis=0) - sorted_values
+selected = xp.where(prefix_before < threshold, sorted_values, 0)
+# order is a permutation, so each output segment receives exactly one value.
+out = jax.ops.segment_sum(selected, order, num_segments=n)""",
     "moe_topk": """matrix = scores.reshape(tokens, experts)
 selected, indices_matrix = jax.lax.top_k(matrix, topk)
 shifted = selected - selected.max(axis=1, keepdims=True)
