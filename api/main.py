@@ -5,6 +5,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 from typing import Literal
 from collections import defaultdict
+import hmac
 import json
 import logging
 import subprocess
@@ -67,6 +68,7 @@ from api.web_submission_store import (
 from api.web_cloud_submissions import (
     current_submission_page as current_web_submission_page,
     enqueue_submission as enqueue_web_submission,
+    reconcile_active_submissions,
     refresh_submission as refresh_web_submission,
 )
 from api.web_pytorch_submissions import run_pytorch_submission
@@ -572,6 +574,22 @@ def _enqueue_modal_cuda(task_id: str, request: ModalCudaRequest, user: UserConte
 def create_modal_cuda_submission(task_id: str, request: ModalCudaRequest, user: UserContext = Depends(require_user)):
     """Queue one submission and return immediately; earlier calls continue."""
     return _enqueue_modal_cuda(task_id, request, user)
+
+
+@app.post("/api/internal/reconcile-submissions")
+def reconcile_web_submissions(http_request: Request):
+    """Refresh active jobs when invoked by the external scheduler."""
+    expected = os.environ.get("KF_RECONCILE_SECRET", "")
+    authorization = http_request.headers.get("authorization", "")
+    supplied = authorization.removeprefix("Bearer ").strip()
+    if not expected:
+        raise HTTPException(status_code=503, detail="Submission reconciliation is not configured.")
+    if not supplied or not hmac.compare_digest(supplied, expected):
+        raise HTTPException(status_code=401, detail="Invalid reconciliation credential.")
+    try:
+        return reconcile_active_submissions()
+    except WebStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
 
 
 @app.get("/api/gpu/cloud/modal/submissions")

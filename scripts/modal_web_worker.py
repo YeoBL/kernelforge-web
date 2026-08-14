@@ -48,7 +48,10 @@ with API_IMAGE.imports():
     from api.main import app as _fastapi_app
 
 app = modal.App(APP_NAME)
-WEB_SECRETS = [modal.Secret.from_name("kernelforge-web-secrets")]
+WEB_SECRETS = [
+    modal.Secret.from_name("kernelforge-web-secrets"),
+    modal.Secret.from_name("kernelforge-reconcile-secret"),
+]
 
 
 @app.function(
@@ -79,32 +82,10 @@ def check_pytorch(task_id: str, code: str) -> dict:
     timeout=300,
     # Most curriculum data is served statically; authenticated API traffic can
     # scale down quickly between interactions.
-    scaledown_window=30,
+    scaledown_window=2,
     enable_memory_snapshot=True,
 )
 @modal.concurrent(max_inputs=64, target_inputs=48)
 @modal.asgi_app()
 def web_api():
     return _fastapi_app
-
-
-@app.function(
-    name="reconcile_submissions",
-    image=API_IMAGE,
-    secrets=WEB_SECRETS,
-    cpu=0.5,
-    memory=1024,
-    timeout=300,
-    schedule=modal.Period(minutes=1),
-)
-def reconcile_submissions() -> dict[str, int]:
-    """Persist completed Modal calls even when no browser is polling."""
-    from api.web_cloud_submissions import refresh_submission
-    from api.web_submission_store import active_submission_ids
-
-    identifiers = active_submission_ids(user_id=None, limit=250)
-    refreshed = 0
-    for submission_id in identifiers:
-        refresh_submission(submission_id, user_id=None)
-        refreshed += 1
-    return {"found": len(identifiers), "refreshed": refreshed}

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any
 
@@ -119,14 +118,21 @@ def refresh_submission(submission_id: str, *, user_id: str | None) -> dict[str, 
 def current_submission_page(*, user_id: str | None, task_id: str | None, page: int,
                             page_size: int, query: str | None, verdict: str | None,
                             track: str | None = None, runtime_id: str | None = None) -> dict[str, Any]:
-    identifiers = active_submission_ids(user_id=user_id, limit=20)
-    if identifiers:
-        with ThreadPoolExecutor(max_workers=min(6, len(identifiers))) as executor:
-            list(executor.map(lambda identifier: refresh_submission(identifier, user_id=user_id), identifiers))
     return list_submission_page(
         user_id=user_id, task_id=task_id, page=page, page_size=page_size, query=query,
         verdict=verdict, track=track, runtime_id=runtime_id,
     )
 
 
-__all__ = ["current_submission_page", "enqueue_submission", "refresh_submission"]
+def reconcile_active_submissions(*, limit: int = 250) -> dict[str, int]:
+    """Refresh all active jobs from one externally scheduled invocation."""
+    identifiers = active_submission_ids(user_id=None, limit=limit)
+    for submission_id in identifiers:
+        refresh_submission(submission_id, user_id=None)
+    return {"active": len(identifiers), "refreshed": len(identifiers)}
+
+
+__all__ = [
+    "current_submission_page", "enqueue_submission", "reconcile_active_submissions",
+    "refresh_submission",
+]

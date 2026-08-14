@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { AlertCircle, CheckCircle2, ChevronLeft, ChevronRight, Clock3, Cloud, Code2, ExternalLink, LoaderCircle, Search, XCircle } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { apiFetch } from '../../../lib/api';
+import { isSupabaseConfigured, supabase } from '../../../lib/supabase';
 import { useAuth } from '../../AuthProvider';
 
 export type CloudSubmission = {
@@ -182,6 +183,7 @@ export default function SubmissionList({
   const [verdictFilter, setVerdictFilter] = useState('all');
   const [track, setTrack] = useState<'all' | 'pytorch' | 'gpu'>(trackFilter ?? 'all');
   const [language, setLanguage] = useState('all');
+  const [realtimeRefreshKey, setRealtimeRefreshKey] = useState(0);
   const [pagination, setPagination] = useState<PaginationState>({ page: 1, page_size: taskId ? 5 : showFilters ? 15 : 10, total: 0, page_count: 1 });
   const detailRef = useRef<HTMLDivElement | null>(null);
   const reportedAcceptedIds = useRef(new Set<string>());
@@ -217,7 +219,10 @@ export default function SubmissionList({
   useEffect(() => {
     let cancelled = false;
     let timer: number | undefined;
+    let retries = 0;
     const load = async () => {
+      if (timer) window.clearTimeout(timer);
+      timer = undefined;
       try {
         const parameters = new URLSearchParams({ page: String(pagination.page), page_size: String(pageSize) });
         if (taskId) parameters.set('task_id', taskId);
@@ -242,21 +247,50 @@ export default function SubmissionList({
         setPagination(payload.pagination as PaginationState);
         setError('');
         setLoading(false);
+        retries = 0;
         const hasActive = loaded.some(item => !terminalStatuses.has(item.status));
-        timer = window.setTimeout(load, hasActive ? 2500 : 12000);
+        if (hasActive && !document.hidden) timer = window.setTimeout(load, 15000);
       } catch (caught) {
         if (cancelled) return;
         setError(caught instanceof Error ? caught.message : 'Could not load submissions.');
         setLoading(false);
-        timer = window.setTimeout(load, 8000);
+        retries += 1;
+        if (retries <= 2 && !document.hidden) timer = window.setTimeout(load, 15000);
       }
     };
+    const resumeWhenVisible = () => {
+      if (document.hidden) {
+        if (timer) window.clearTimeout(timer);
+      } else {
+        void load();
+      }
+    };
+    document.addEventListener('visibilitychange', resumeWhenVisible);
     void load();
     return () => {
       cancelled = true;
       if (timer) window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', resumeWhenVisible);
     };
-  }, [language, onAccepted, pageSize, pagination.page, query, refreshKey, requestAll, taskId, track, user?.is_admin, verdictFilter]);
+  }, [language, onAccepted, pageSize, pagination.page, query, realtimeRefreshKey, refreshKey, requestAll, taskId, track, user?.is_admin, verdictFilter]);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured || !user?.id) return;
+    const channel = supabase
+      .channel(`submission-updates:${requestAll ? 'all' : user.id}:${taskId ?? 'all'}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'submissions',
+          ...(requestAll ? {} : { filter: `user_id=eq.${user.id}` }),
+        },
+        () => setRealtimeRefreshKey(value => value + 1),
+      )
+      .subscribe();
+    return () => { void supabase.removeChannel(channel); };
+  }, [requestAll, taskId, user?.id]);
 
   useEffect(() => {
     setPagination(current => ({ ...current, page: 1 }));
