@@ -595,6 +595,7 @@ def reconcile_web_submissions(http_request: Request):
 @app.get("/api/gpu/cloud/modal/submissions")
 def modal_cuda_submissions(
     http_request: Request,
+    response: Response,
     task_id: str | None = None,
     limit: int | None = None,
     page: int = 1,
@@ -606,7 +607,12 @@ def modal_cuda_submissions(
     request_all: bool = False,
     user: UserContext = Depends(require_user),
 ):
-    """List persistent submissions, refreshing non-terminal Modal calls."""
+    """List persistent submissions without keeping the API container warm."""
+    # Supabase Realtime carries submission updates in the web client. A short
+    # private cache also protects the API from older tabs that still contain
+    # the retired 15-second polling loop; private prevents cross-user reuse.
+    response.headers["Cache-Control"] = "private, max-age=60"
+    response.headers["Vary"] = "Authorization"
     if WEB_MODE:
         current_admin = require_admin(http_request) if request_all else None
         result = current_web_submission_page(
