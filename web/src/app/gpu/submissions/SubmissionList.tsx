@@ -248,29 +248,18 @@ export default function SubmissionList({
         setError('');
         setLoading(false);
         retries = 0;
-        const hasActive = loaded.some(item => !terminalStatuses.has(item.status));
-        if (hasActive && !document.hidden) timer = window.setTimeout(load, 15000);
       } catch (caught) {
         if (cancelled) return;
         setError(caught instanceof Error ? caught.message : 'Could not load submissions.');
         setLoading(false);
         retries += 1;
-        if (retries <= 2 && !document.hidden) timer = window.setTimeout(load, 15000);
+        if (retries <= 2) timer = window.setTimeout(load, 15000);
       }
     };
-    const resumeWhenVisible = () => {
-      if (document.hidden) {
-        if (timer) window.clearTimeout(timer);
-      } else {
-        void load();
-      }
-    };
-    document.addEventListener('visibilitychange', resumeWhenVisible);
     void load();
     return () => {
       cancelled = true;
       if (timer) window.clearTimeout(timer);
-      document.removeEventListener('visibilitychange', resumeWhenVisible);
     };
   }, [language, onAccepted, pageSize, pagination.page, query, realtimeRefreshKey, refreshKey, requestAll, taskId, track, user?.is_admin, verdictFilter]);
 

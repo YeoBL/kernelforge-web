@@ -99,6 +99,14 @@ class ModalClientTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "queued")
 
+    def test_cancel_stops_untracked_call(self):
+        call = SimpleNamespace(cancel=lambda: None)
+        fake_modal = SimpleNamespace(
+            FunctionCall=SimpleNamespace(from_id=lambda job_id: call),
+        )
+        with patch.object(modal_cuda, "_modal_module", return_value=fake_modal):
+            modal_cuda.cancel_verification("fc-123")
+
     def test_missing_credentials_fails_without_remote_call(self):
         with patch.object(modal_cuda, "_modal_module", return_value=SimpleNamespace()), patch.object(
             modal_cuda, "_has_credentials", return_value=False

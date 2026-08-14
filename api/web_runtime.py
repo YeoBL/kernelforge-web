@@ -30,4 +30,17 @@ def check_pytorch(task_id: str, code: str) -> dict:
     return _call("check_pytorch", task_id, code)
 
 
-__all__ = ["WebRuntimeError", "check_pytorch"]
+def start_submission_reconciler(submission_id: str) -> str:
+    """Attach one lightweight reconciler to an asynchronous grading call."""
+    try:
+        function = modal.Function.from_name(APP_NAME, "reconcile_submission")
+        call = function.spawn(submission_id)
+    except Exception as error:
+        raise WebRuntimeError(f"Could not start submission reconciliation: {error}") from error
+    call_id = getattr(call, "object_id", None)
+    if not call_id:
+        raise WebRuntimeError("Modal did not return a reconciliation call identifier.")
+    return str(call_id)
+
+
+__all__ = ["WebRuntimeError", "check_pytorch", "start_submission_reconciler"]

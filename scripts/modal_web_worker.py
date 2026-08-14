@@ -74,6 +74,43 @@ def check_pytorch(task_id: str, code: str) -> dict:
 
 
 @app.function(
+    name="reconcile_submission",
+    image=API_IMAGE,
+    secrets=WEB_SECRETS,
+    cpu=0.125,
+    memory=128,
+    timeout=1900,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def reconcile_submission_worker(submission_id: str) -> dict:
+    """Track one grading call only for as long as that call is active."""
+    from api.web_cloud_submissions import follow_submission
+
+    return follow_submission(submission_id)
+
+
+@app.function(
+    name="resume_active_submissions",
+    image=API_IMAGE,
+    secrets=WEB_SECRETS,
+    cpu=0.125,
+    memory=128,
+    timeout=60,
+    scaledown_window=2,
+    single_use_containers=True,
+)
+def resume_active_submissions() -> dict[str, int]:
+    """Attach reconcilers to rows left active by an interrupted deployment."""
+    from api.web_submission_store import active_submission_ids
+
+    identifiers = active_submission_ids(user_id=None, limit=250)
+    for submission_id in identifiers:
+        reconcile_submission_worker.spawn(submission_id)
+    return {"resumed": len(identifiers)}
+
+
+@app.function(
     name="web_api",
     image=API_IMAGE,
     secrets=WEB_SECRETS,

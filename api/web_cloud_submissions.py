@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import time
 from typing import Any
 
-from api.modal_cuda import ModalCudaError, poll_verification, submit_verification
+from api.modal_cuda import cancel_verification, ModalCudaError, poll_verification, submit_verification
 from api.native_results import native_submission_verdict
+from api.web_runtime import start_submission_reconciler, WebRuntimeError
 from api.web_submission_store import (
     active_submission_ids,
     cancel_prepared_submission,
@@ -14,6 +16,7 @@ from api.web_submission_store import (
     list_submission_page,
     prepare_submission,
     update_submission,
+    WebStoreError,
 )
 
 
@@ -47,6 +50,21 @@ def enqueue_submission(*, user_id: str, task_id: str, task_title: str, difficult
     except Exception:
         cancel_prepared_submission(submission_id, user_id)
         raise
+    try:
+        start_submission_reconciler(submission_id)
+    except WebRuntimeError as error:
+        # A grading call without a reconciler would leave the page polling
+        # forever. Fail visibly and cancel the untracked call instead.
+        try:
+            cancel_verification(remote["job_id"])
+        except ModalCudaError:
+            pass
+        update_submission(submission_id, {
+            "status": "failed",
+            "verdict": "system_error",
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "error": str(error)[:2000],
+        })
     submission = get_submission(submission_id, user_id=user_id)
     if submission is None:
         raise RuntimeError("The queued submission could not be loaded.")
@@ -132,7 +150,38 @@ def reconcile_active_submissions(*, limit: int = 250) -> dict[str, int]:
     return {"active": len(identifiers), "refreshed": len(identifiers)}
 
 
+def follow_submission(submission_id: str, *, poll_interval_seconds: float = 5.0,
+                      max_wait_seconds: float = _QUEUE_TIMEOUT_SECONDS + 30) -> dict[str, Any]:
+    """Follow one grading call until Supabase contains a terminal result."""
+    deadline = time.monotonic() + max_wait_seconds
+    checks = 0
+    while True:
+        try:
+            submission = refresh_submission(submission_id, user_id=None)
+        except WebStoreError:
+            pass
+        else:
+            if submission is None:
+                return {"submission_id": submission_id, "status": "missing", "checks": checks + 1}
+            if submission["status"] in {"completed", "failed"}:
+                return {
+                    "submission_id": submission_id,
+                    "status": submission["status"],
+                    "checks": checks + 1,
+                }
+        checks += 1
+        if time.monotonic() >= deadline:
+            update_submission(submission_id, {
+                "status": "failed",
+                "verdict": "system_error",
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+                "error": "Submission reconciliation exceeded its tracking window.",
+            })
+            return {"submission_id": submission_id, "status": "failed", "checks": checks}
+        time.sleep(max(0.0, poll_interval_seconds))
+
+
 __all__ = [
     "current_submission_page", "enqueue_submission", "reconcile_active_submissions",
-    "refresh_submission",
+    "follow_submission", "refresh_submission",
 ]

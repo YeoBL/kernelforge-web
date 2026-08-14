@@ -294,11 +294,25 @@ def poll_verification(job_id: str) -> dict[str, Any]:
             return {"job_id": job_id, "status": "running", "provider": "modal"}
         raise ModalCudaError(f"Modal verification failed: {_format_error(error, 'polling the cloud result')}") from error
 
+
+def cancel_verification(job_id: str) -> None:
+    """Cancel a grading call that can no longer be tracked safely."""
+    modal = _modal_module()
+    try:
+        call = _with_retries(
+            "modal.function_call_fetch",
+            lambda: modal.FunctionCall.from_id(job_id),
+        )
+        _with_retries("modal.function_call_cancel", lambda: call.cancel())
+    except Exception as error:
+        raise ModalCudaError(_format_error(error, "cancelling the cloud result")) from error
+
 __all__ = [
     "MODAL_APP_NAME",
     "MODAL_FUNCTION_NAME",
     "MODAL_FUNCTIONS",
     "ModalCudaError",
+    "cancel_verification",
     "integration_status",
     "poll_verification",
     "submit_verification",
