@@ -231,7 +231,7 @@ export default function SubmissionList({
         if (track !== 'all') parameters.set('track', track);
         if (language !== 'all') parameters.set('runtime_id', language);
         if (user?.is_admin && requestAll) parameters.set('request_all', 'true');
-        const response = await apiFetch(`/gpu/cloud/modal/submissions?${parameters}`);
+        const response = await apiFetch(`/gpu/cloud/modal/submissions?${parameters}`, { cache: 'no-store' });
         const payload = await response.json();
         if (!response.ok) throw new Error(payload.detail ?? 'Could not load submissions.');
         if (cancelled) return;

@@ -611,7 +611,7 @@ def modal_cuda_submissions(
     # Supabase Realtime carries submission updates in the web client. A short
     # private cache also protects the API from older tabs that still contain
     # the retired 15-second polling loop; private prevents cross-user reuse.
-    response.headers["Cache-Control"] = "private, max-age=60"
+    response.headers["Cache-Control"] = "private, max-age=300"
     response.headers["Vary"] = "Authorization"
     if WEB_MODE:
         current_admin = require_admin(http_request) if request_all else None
